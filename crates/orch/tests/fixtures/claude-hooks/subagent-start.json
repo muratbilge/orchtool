@@ -1,0 +1,9 @@
+{
+ "session_id": "d50ad9b8-c655-4620-85b1-1fbded03a881",
+ "transcript_path": "/home/u/.claude/projects/x/session.jsonl",
+ "cwd": "/tmp/cap",
+ "prompt_id": "f2baad5d-cbb1-4bf0-bad7-4d9ec6471ffb",
+ "agent_id": "aa75479a9896b0b01",
+ "agent_type": "Explore",
+ "hook_event_name": "SubagentStart"
+}

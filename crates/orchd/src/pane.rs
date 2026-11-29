@@ -47,6 +47,8 @@ pub struct Pane {
     /// Agent kind: from argv, or learned when an agent registers from inside this pane.
     kind: Mutex<Option<String>>,
     session_hint: Mutex<Option<(String, String)>>,
+    /// Background work its agent reported (`pane.background`). A leaf lock.
+    background: Mutex<crate::background::Background>,
 }
 
 impl Pane {
@@ -141,6 +143,7 @@ impl Pane {
             next_client: AtomicU64::new(1),
             kind: Mutex::new(None),
             session_hint: Mutex::new(None),
+            background: Mutex::new(Default::default()),
         });
         *pane.kind.lock().unwrap() = detect::agent_kind(&pane.argv).map(str::to_string);
 
@@ -390,6 +393,23 @@ impl Pane {
         self.term.lock().unwrap().visible_text()
     }
 
+    /// Applies a `pane.background` report; true when the set changed.
+    pub fn background_apply(&self, op: orch_proto::api::BackgroundOp) -> bool {
+        self.background
+            .lock()
+            .unwrap()
+            .apply(op, crate::background::now_ms())
+    }
+
+    /// The background work running now; none once the program exited.
+    pub fn background(&self) -> Vec<orch_proto::api::BackgroundTask> {
+        let mut b = self.background.lock().unwrap();
+        if self.exit_code().is_some() {
+            b.apply(orch_proto::api::BackgroundOp::Clear {}, 0);
+        }
+        b.current(crate::background::now_ms())
+    }
+
     pub fn info(&self) -> PaneInfo {
         let (rows, cols, title) = {
             let t = self.term.lock().unwrap();
@@ -417,6 +437,7 @@ impl Pane {
             agent: self.agent(&self.visible_text()),
             limit_reset: crate::limits::info(&self.id).and_then(|(r, _)| r),
             auto_continue: crate::limits::auto_continue(&self.id, None),
+            background: self.background(),
             agent_status: match self.detect() {
                 Detected::None => None,
                 d => Some(

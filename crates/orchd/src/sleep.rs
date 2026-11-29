@@ -749,6 +749,15 @@ impl Daemon {
             }) {
                 busy.push("reports working (its hooks): its turn would be interrupted".into());
             }
+            // Work the agent left running behind its prompt: an "idle" agent may still have
+            // subagents or background commands that the sleep would end.
+            let background = p.background();
+            if !background.is_empty() {
+                busy.push(format!(
+                    "has {}: they end and are not resumed",
+                    crate::background::describe(&background, crate::background::now_ms())
+                ));
+            }
             if let Some(q) = questions
                 .iter()
                 .find(|q| sp.bus_name.as_ref() == Some(&q.from))

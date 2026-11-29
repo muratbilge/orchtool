@@ -1,0 +1,15 @@
+{
+ "session_id": "d50ad9b8-c655-4620-85b1-1fbded03a881",
+ "transcript_path": "/home/u/.claude/projects/x/session.jsonl",
+ "cwd": "/tmp/cap",
+ "prompt_id": "1d422450-8476-4b0e-a43a-6d649c7b957c",
+ "permission_mode": "default",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "Stop",
+ "stop_hook_active": false,
+ "last_assistant_message": "The `sleep 20` background command finished with exit code 0.",
+ "background_tasks": [],
+ "session_crons": []
+}

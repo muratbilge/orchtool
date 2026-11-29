@@ -18,7 +18,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(90);
 const CHECK_EVERY: Duration = Duration::from_millis(250);
 const ENTER_AFTER: Duration = Duration::from_millis(300);
 pub const RESTART_NOTE: &str = "orchd was restarted while you were working (orch stop-daemon --restart); \
-the restart is done. Your last tool call was interrupted: check its outcome, then continue where you stopped.";
+the restart is done. Your last tool call and any background work (running commands, subagents) were \
+interrupted: check their outcome, then continue where you stopped.";
 /// For agents that were working when orchd (or the whole machine) stopped without warning.
 pub const RECOVERY_NOTE: &str = "orchd or the machine stopped unexpectedly while you were working; orchd has \
 brought your pane back. Your last tool call and any background work (running commands, subagents) were lost: \
@@ -51,8 +52,12 @@ pub struct Saved {
 /// Defined in orch-proto: a sleeping workspace in the layout carries the same record.
 pub use orch_proto::layout::SavedPane;
 
-fn should_continue(agent: Option<&str>, status: Detected, asking: bool) -> bool {
-    matches!(agent, Some("claude" | "codex")) && status == Detected::Working && !asking
+/// `background`: it reported background work (subagents, background commands) still running,
+/// which the restart ends like a working turn.
+fn should_continue(agent: Option<&str>, status: Detected, asking: bool, background: bool) -> bool {
+    matches!(agent, Some("claude" | "codex"))
+        && (status == Detected::Working || background && status == Detected::Idle)
+        && !asking
 }
 
 /// One attempt per restored pane. Never turn a timeout, dialog or limit into permission to type.
@@ -338,6 +343,7 @@ impl Daemon {
                 agent.as_deref(),
                 detect::detect(&screen, agent.as_deref()),
                 asking,
+                !p.background().is_empty(),
             );
             let process = agent.as_deref().and_then(|kind| {
                 crate::conversation::discover(
@@ -649,8 +655,8 @@ mod tests {
     #[test]
     fn only_working_known_agents_without_human_questions_are_eligible() {
         for kind in [Some("claude"), Some("codex")] {
-            assert!(should_continue(kind, Detected::Working, false));
-            assert!(!should_continue(kind, Detected::Working, true));
+            assert!(should_continue(kind, Detected::Working, false, false));
+            assert!(!should_continue(kind, Detected::Working, true, false));
             for status in [
                 Detected::Idle,
                 Detected::Blocked,
@@ -658,11 +664,24 @@ mod tests {
                 Detected::Unknown,
                 Detected::Done,
             ] {
-                assert!(!should_continue(kind, status, false));
+                assert!(!should_continue(kind, status, false, false));
+            }
+            // Idle at its prompt with background work running: that work is lost as well.
+            assert!(should_continue(kind, Detected::Idle, false, true));
+            assert!(should_continue(kind, Detected::Working, false, true));
+            assert!(!should_continue(kind, Detected::Idle, true, true));
+            for status in [Detected::Blocked, Detected::Limited, Detected::Done] {
+                assert!(!should_continue(kind, status, false, true));
             }
         }
-        assert!(!should_continue(None, Detected::Working, false));
-        assert!(!should_continue(Some("shell"), Detected::Working, false));
+        assert!(!should_continue(None, Detected::Working, false, false));
+        assert!(!should_continue(None, Detected::Idle, false, true));
+        assert!(!should_continue(
+            Some("shell"),
+            Detected::Working,
+            false,
+            false
+        ));
     }
 
     #[test]

@@ -1,5 +1,42 @@
 # Status
 
+## 2026-11-29 — Background work per pane (subagents, background shells) — Claude (Opus)
+
+- Gap: a Claude session at its prompt with background subagents / `run_in_background` shells counted as idle;
+  `ws sleep` ended that work silently. Now the hook reports it (`pane.background {pane, reporter_pid, agent, op:
+  set|start|end|clear}`), orchd keeps it per pane in memory (`background.rs`: ≤ 32 tasks, ids ≤ 128 bytes, labels
+  one clean line ≤ 80 chars, expiry 24 h, gone with the pane's program; sleep / wake / restart make new panes),
+  and accepts it only from the pane's process tree (Codex: also only a `--no-daemon` client, as `pane.session`).
+- Shown additively: `PaneInfo.background`, `AgentRow.background` (`agent.list`, event stream),
+  `orch watch` `agents[].background` + `workspaces[].background` / `tabs[].background` (contract note §
+  "Background work"), `orch agents` (`idle +2` and a `background:` line), `orch ls`, TUI ◐ `+N`. Status strings
+  keep their meaning.
+- `ws sleep`: blocker "has N background task(s) running (…): they end and are not resumed"; `--force` marks the
+  agent interrupted. Restart / autosave: an idle agent with background work is `was_working` (gets the note);
+  `RESTART_NOTE` now also names background work.
+- **Verified with real Claude Code 2.1.332** (two `claude -p --model haiku` runs with hooks logging stdin;
+  trimmed payloads in `crates/orch/tests/fixtures/claude-hooks/`): `SubagentStart` fires for a background
+  subagent (before the Agent tool's PostToolUse); `SubagentStop` fires when it ends, also after the main `Stop`;
+  `Stop` and `SubagentStop` carry `background_tasks` (`{id, type: subagent|shell, status, description,
+  agent_type? | command?}`) plus `session_crons`; **`SubagentStop`'s snapshot still lists the stopping subagent as
+  `running`** (the hook leaves it out); a background shell has no end hook, the next `Stop` (after its
+  completion notification) no longer lists it; tool events inside a subagent carry `agent_id` / `agent_type`;
+  `SessionEnd.reason` was `other` (headless). Only status `running` was seen; anything not known to be
+  finished counts as running.
+- **Not verified:** the interactive TUI (only headless `-p`); other `type`s (monitor/workflow/teammate) and
+  status values; `SessionStart` source clear/compact (left alone: they keep the set). **Codex half entirely
+  unverified** (SubagentStart/SubagentStop from the docs; its hooks need Murat's trust in `/hooks`; the README
+  lists the entries to add). Not wired in `~/.claude/settings.json` / `~/.codex/hooks.json` yet (Murat).
+- Note: tool events inside a background subagent still set the bus status `working` (unchanged behaviour), so
+  the phone may show such an agent as working while its screen is idle.
+- Tests: `background::tests::*` (set/start/end/clear, expiry, bounds), `bus::background_tests::*` (real
+  fixtures → ops, defensive parsing, Codex mapping, local pane only), `server::background_report_tests`
+  (process-tree and Codex `--no-daemon` rejection, agent rows, exit, `was_working`), `restore` eligibility,
+  `watch::tests::background_work_goes_to_the_agent_and_its_workspace`, orch-proto wire / old-row tests, and
+  e2e `tests/background.rs` (a fake Claude runs the real `orch hook` with the fixtures: pane row, event stream,
+  `orch agents/ls/watch`, sleep exit 15 with the reason, `set []` / SubagentStop / SessionEnd unblock,
+  `--force` → interrupted, outside reporter refused, pane exit clears).
+
 ## 2026-11-23 — Sleep: the note can't join the pane title — Claude (Opus, for Codex)
 
 - Codex's review (c): `Pane::show` fed the note into the live parser after the PTY reader had started, so a

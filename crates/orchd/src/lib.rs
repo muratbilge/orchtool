@@ -2,6 +2,7 @@
 
 pub mod agent_start;
 pub mod autosave;
+pub mod background;
 pub mod bus;
 pub mod conversation;
 pub mod detect;

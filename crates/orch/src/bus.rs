@@ -1,7 +1,10 @@
 //! CLI side of the agent bus: timeline, messages, questions, Claude Code hook.
 
 use anyhow::{bail, Result};
-use orch_proto::api::{AgentRow, MessageRow, QuestionRow, Request, SendMessage, Stream};
+use orch_proto::api::{
+    AgentRow, BackgroundOp, BackgroundTask, MessageRow, PaneBackground, QuestionRow, Request,
+    SendMessage, Stream,
+};
 use orch_proto::client::{register_request, Conn};
 use std::io::Read;
 use std::path::Path;
@@ -57,17 +60,56 @@ pub async fn agents(conn: &mut Conn, json: bool) -> Result<()> {
     let rows: Vec<AgentRow> = serde_json::from_value(v["agents"].clone())?;
     println!("NAME                       KIND     STATUS    SEEN      PANE              NOTE");
     for a in rows {
+        // "idle +2": idle at its prompt, with 2 background tasks still running.
+        let status = match a.background.len() {
+            0 => a.status.clone(),
+            n => format!("{} +{n}", a.status),
+        };
         println!(
             "{:<26} {:<8} {:<9} {:<9} {:<17} {}",
             a.name,
             a.kind,
-            a.status,
+            status,
             clock(a.last_seen_ms),
             a.pane.unwrap_or_default(),
             a.status_text.unwrap_or_default()
         );
+        if !a.background.is_empty() {
+            println!("    {}", background_line(&a.background));
+        }
     }
     Ok(())
+}
+
+/// "background: subagent Explore (3m), shell `npm test` (12s)" for `orch ls` / `orch agents`.
+pub(crate) fn background_line(tasks: &[BackgroundTask]) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let items: Vec<String> = tasks
+        .iter()
+        .map(|t| {
+            let label = match (t.kind.as_str(), t.label.is_empty()) {
+                (_, true) => String::new(),
+                ("shell", false) => format!(" `{}`", t.label),
+                _ => format!(" {}", t.label),
+            };
+            format!(
+                "{}{label} ({})",
+                t.kind,
+                age((now - t.since_ms).max(0) / 1000)
+            )
+        })
+        .collect();
+    format!("background: {}", items.join(", "))
+}
+
+fn age(secs: i64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 7200 => format!("{}m", s / 60),
+        s => format!("{}h", s / 3600),
+    }
 }
 
 pub async fn tail(mut conn: Conn, follow: bool, lines: usize) -> Result<()> {
@@ -254,15 +296,134 @@ pub async fn ask(
     Ok(())
 }
 
+/// The local orch pane (`orch:pN`) of `ORCH_PANE`, else None (herdr, none, malformed).
+fn local_pane(pane: Option<&str>) -> Option<&str> {
+    let p = pane?.strip_prefix("orch:")?;
+    p.strip_prefix('p')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(p)
+}
+
+/// Statuses in a `background_tasks` entry that mean it is over. Claude 2.1.332 was only seen
+/// sending "running"; anything not known to be finished counts as running (a wrong "running"
+/// only refuses a sleep until the next snapshot, a wrong "finished" lets a sleep end it).
+const FINISHED: &[&str] = &[
+    "completed",
+    "complete",
+    "done",
+    "finished",
+    "failed",
+    "error",
+    "killed",
+    "stopped",
+    "cancelled",
+    "canceled",
+    "exited",
+];
+
+/// One `background_tasks` entry as a task (None without an id or when it is over).
+fn snapshot_task(t: &serde_json::Value) -> Option<BackgroundTask> {
+    let id = t["id"].as_str()?;
+    if t["status"]
+        .as_str()
+        .is_some_and(|s| FINISHED.contains(&s.to_ascii_lowercase().as_str()))
+    {
+        return None;
+    }
+    let kind = t["type"].as_str().unwrap_or("other");
+    let field = |k: &str| t[k].as_str().filter(|s| !s.trim().is_empty());
+    let label = match kind {
+        "subagent" => field("agent_type")
+            .or(field("name"))
+            .or(field("description")),
+        "shell" => field("command").or(field("description")),
+        _ => field("description")
+            .or(field("name"))
+            .or(field("agent_type")),
+    };
+    Some(BackgroundTask {
+        id: id.into(),
+        kind: kind.into(),
+        label: label.unwrap_or_default().into(),
+        since_ms: 0,
+    })
+}
+
+/// The `set` for a `background_tasks` snapshot (None when the event has none), leaving out
+/// `except` (SubagentStop lists the stopping subagent itself as still running).
+fn snapshot_op(ev: &serde_json::Value, except: Option<&str>) -> Option<BackgroundOp> {
+    let tasks = ev["background_tasks"].as_array()?;
+    Some(BackgroundOp::Set {
+        tasks: tasks
+            .iter()
+            .filter_map(snapshot_task)
+            .filter(|t| Some(t.id.as_str()) != except)
+            .collect(),
+    })
+}
+
+fn subagent(ev: &serde_json::Value) -> Option<BackgroundTask> {
+    Some(BackgroundTask {
+        id: ev["agent_id"].as_str()?.into(),
+        kind: "subagent".into(),
+        label: ev["agent_type"].as_str().unwrap_or_default().into(),
+        since_ms: 0,
+    })
+}
+
+/// What a hook event says about the pane's background work (`pane.background`), if anything.
+/// Claude (verified with 2.1.332, fixtures in tests/fixtures/claude-hooks): SubagentStart /
+/// SubagentStop come for background subagents too, also after the main Stop; Stop and
+/// SubagentStop carry `background_tasks`, the session's snapshot. Codex (from its docs, not
+/// seen): SubagentStart / SubagentStop with `agent_id`; no snapshot.
+fn background_op(kind: &str, ev: &serde_json::Value) -> Option<BackgroundOp> {
+    let event = ev["hook_event_name"].as_str()?;
+    match (kind, event) {
+        (_, "SubagentStart") => Some(BackgroundOp::Start {
+            task: subagent(ev)?,
+        }),
+        ("codex", "SubagentStop") => Some(BackgroundOp::End {
+            id: ev["agent_id"].as_str()?.into(),
+        }),
+        (_, "SubagentStop") => {
+            let id = ev["agent_id"].as_str();
+            snapshot_op(ev, id).or_else(|| Some(BackgroundOp::End { id: id?.into() }))
+        }
+        ("codex", "SessionStart") => Some(BackgroundOp::Clear {}),
+        (_, "Stop") if kind != "codex" => snapshot_op(ev, None),
+        (_, "SessionStart") => matches!(ev["source"].as_str(), Some("startup" | "resume"))
+            .then_some(BackgroundOp::Clear {}),
+        (_, "SessionEnd") if kind != "codex" => Some(BackgroundOp::Clear {}),
+        _ => None,
+    }
+}
+
+/// Sends the event's background report for this pane. Quiet: a refusal (not from the pane's
+/// process tree) or an old orchd that does not know the request changes nothing.
+async fn report_background(
+    conn: &mut Conn,
+    kind: &str,
+    pane: Option<&str>,
+    ev: &serde_json::Value,
+) {
+    let (Some(pane), Some(op)) = (local_pane(pane), background_op(kind, ev)) else {
+        return;
+    };
+    let _ = conn
+        .request(&Request::PaneBackground(PaneBackground {
+            pane: pane.into(),
+            reporter_pid: std::process::id(),
+            agent: kind.into(),
+            op,
+        }))
+        .await;
+}
+
 /// Codex lifecycle hooks identify the session explicitly, never by cwd or rollout mtime.
 /// Require a local pane and SessionStart; turn IDs and notification IDs are not thread IDs.
 fn codex_session<'a>(ev: &'a serde_json::Value, pane: Option<&str>) -> Option<&'a str> {
-    let pane = pane?.strip_prefix("orch:")?;
-    if !pane
-        .strip_prefix('p')
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        || ev["hook_event_name"] != "SessionStart"
-    {
+    local_pane(pane)?;
+    if ev["hook_event_name"] != "SessionStart" {
         return None;
     }
     let id = ev["session_id"].as_str()?;
@@ -279,7 +440,9 @@ fn codex_session<'a>(ev: &'a serde_json::Value, pane: Option<&str>) -> Option<&'
 
 /// Claude Code hook: keep the agent's status current and hand it unread bus messages when
 /// it stops. Must never break Claude: any problem → exit quietly, print nothing.
-/// Wired as `orch hook` for SessionStart, UserPromptSubmit, PreToolUse, Notification, Stop.
+/// Wired as `orch hook` for SessionStart, UserPromptSubmit, PreToolUse, Notification, Stop,
+/// and for the pane's background work SubagentStart, SubagentStop, SessionEnd.
+/// `--kind codex`: SessionStart (identity), SubagentStart / SubagentStop (background work).
 pub async fn hook(socket: &Path, kind: &str) {
     let mut input = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
@@ -287,6 +450,18 @@ pub async fn hook(socket: &Path, kind: &str) {
     let event = ev["hook_event_name"].as_str().unwrap_or("").to_string();
     let mut reg = register_request(kind);
     if kind == "codex" {
+        let subagent_event = matches!(event.as_str(), "SubagentStart" | "SubagentStop");
+        if subagent_event && local_pane(reg.pane.as_deref()).is_some() {
+            // A Codex sub-agent: its pane's background work only, no identity.
+            let pane = reg.pane.clone();
+            let run = async {
+                let mut conn = Conn::unix(socket).await.ok()?;
+                report_background(&mut conn, kind, pane.as_deref(), &ev).await;
+                Some(())
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(3), run).await;
+            return;
+        }
         let Some(id) = codex_session(&ev, reg.pane.as_deref()) else {
             eprintln!(
                 "orch hook: ignored Codex event without a SessionStart UUID and local ORCH_PANE"
@@ -316,8 +491,11 @@ pub async fn hook(socket: &Path, kind: &str) {
             {
                 eprintln!("orch hook: Codex session not recorded: {e}");
             }
+            // A new or resumed session has no sub-agents of the last one running.
+            report_background(&mut conn, kind, reg.pane.as_deref(), &ev).await;
             return Some(());
         }
+        report_background(&mut conn, kind, reg.pane.as_deref(), &ev).await;
         let me = conn.request(&Request::RegisterAgent(reg)).await.ok()?;
         let me = me["name"].as_str()?.to_string();
         let status = |s: &str, t: Option<String>| Request::SetStatus {
@@ -414,6 +592,188 @@ mod session_tests {
             json!({"type":"agent-turn-complete","thread-id":ids[0]}),
         ] {
             assert!(codex_session(&ev, Some("orch:p1")).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Real Claude Code 2.1.332 hook payloads (trimmed), captured from `claude -p` runs that
+    /// started a background subagent and a background `sleep 20`.
+    fn fixture(name: &str) -> serde_json::Value {
+        let path = format!(
+            "{}/tests/fixtures/claude-hooks/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn ids(op: &BackgroundOp) -> Vec<(String, String, String)> {
+        match op {
+            BackgroundOp::Set { tasks } => tasks
+                .iter()
+                .map(|t| (t.id.clone(), t.kind.clone(), t.label.clone()))
+                .collect(),
+            other => panic!("not a set: {other:?}"),
+        }
+    }
+
+    fn t(id: &str, kind: &str, label: &str) -> (String, String, String) {
+        (id.into(), kind.into(), label.into())
+    }
+
+    #[test]
+    fn claude_payloads_map_to_background_reports() {
+        assert_eq!(
+            background_op("claude", &fixture("subagent-start")),
+            Some(BackgroundOp::Start {
+                task: BackgroundTask {
+                    id: "aa75479a9896b0b01".into(),
+                    kind: "subagent".into(),
+                    label: "Explore".into(),
+                    since_ms: 0,
+                }
+            })
+        );
+        // SubagentStop's snapshot still lists the stopping subagent as running: left out.
+        let op = background_op("claude", &fixture("subagent-stop")).unwrap();
+        assert_eq!(ids(&op), [t("bcs4mxp8s", "shell", "sleep 20")]);
+        let op = background_op("claude", &fixture("subagent-stop-after-stop")).unwrap();
+        assert_eq!(ids(&op), []);
+        // Stop: the snapshot of what still runs behind the prompt.
+        let op = background_op("claude", &fixture("stop-shell-running")).unwrap();
+        assert_eq!(ids(&op), [t("bcs4mxp8s", "shell", "sleep 20")]);
+        let op = background_op("claude", &fixture("stop-subagent-running")).unwrap();
+        assert_eq!(
+            ids(&op),
+            [t("a7ed05a9afff2ea30", "subagent", "general-purpose")]
+        );
+        let op = background_op("claude", &fixture("stop-nothing-left")).unwrap();
+        assert_eq!(ids(&op), []);
+        assert_eq!(
+            background_op("claude", &fixture("session-start")),
+            Some(BackgroundOp::Clear {})
+        );
+        assert_eq!(
+            background_op("claude", &fixture("session-end")),
+            Some(BackgroundOp::Clear {})
+        );
+        // Tool events (also inside a subagent, or starting a background shell) say nothing.
+        assert_eq!(
+            background_op("claude", &fixture("pre-tool-use-in-subagent")),
+            None
+        );
+        assert_eq!(
+            background_op("claude", &fixture("pre-tool-use-background-shell")),
+            None
+        );
+    }
+
+    #[test]
+    fn claude_payloads_are_read_defensively() {
+        // No snapshot: SubagentStop ends that one, Stop says nothing.
+        assert_eq!(
+            background_op(
+                "claude",
+                &json!({"hook_event_name":"SubagentStop","agent_id":"a1"})
+            ),
+            Some(BackgroundOp::End { id: "a1".into() })
+        );
+        assert_eq!(
+            background_op("claude", &json!({"hook_event_name":"Stop"})),
+            None
+        );
+        assert_eq!(
+            background_op("claude", &json!({"hook_event_name":"SubagentStart"})),
+            None
+        );
+        // Compacting or clearing the conversation does not end background work.
+        for source in ["compact", "clear", "fork", "other"] {
+            assert_eq!(
+                background_op(
+                    "claude",
+                    &json!({"hook_event_name":"SessionStart","source":source})
+                ),
+                None
+            );
+        }
+        // Finished entries, entries without an id, unknown kinds and statuses.
+        let ev = json!({"hook_event_name":"Stop","background_tasks":[
+            {"id":"a","type":"shell","status":"completed","command":"x"},
+            {"id":"b","type":"shell","status":"Killed","command":"x"},
+            {"type":"shell","status":"running","command":"no id"},
+            {"id":"c","type":"monitor","status":"running","description":"watch logs"},
+            {"id":"d","type":"workflow","status":"pending","name":"wf"},
+            {"id":"e","type":"shell","command":"   ","description":"desc only"},
+            {"id":"f","status":"running"},
+            "garbage",
+        ]});
+        let op = background_op("claude", &ev).unwrap();
+        assert_eq!(
+            ids(&op),
+            [
+                t("c", "monitor", "watch logs"),
+                t("d", "workflow", "wf"),
+                t("e", "shell", "desc only"),
+                t("f", "other", ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_subagent_events_map_to_start_and_end() {
+        let start = json!({"hook_event_name":"SubagentStart","session_id":"11111111-1111-4111-8111-111111111111",
+            "agent_id":"sub-1","agent_type":"explorer","turn_id":"t1"});
+        assert_eq!(
+            background_op("codex", &start),
+            Some(BackgroundOp::Start {
+                task: BackgroundTask {
+                    id: "sub-1".into(),
+                    kind: "subagent".into(),
+                    label: "explorer".into(),
+                    since_ms: 0,
+                }
+            })
+        );
+        // A snapshot field is not a Codex thing: SubagentStop always ends just that one.
+        let stop =
+            json!({"hook_event_name":"SubagentStop","agent_id":"sub-1","background_tasks":[]});
+        assert_eq!(
+            background_op("codex", &stop),
+            Some(BackgroundOp::End { id: "sub-1".into() })
+        );
+        assert_eq!(
+            background_op(
+                "codex",
+                &json!({"hook_event_name":"SessionStart","source":"resume"})
+            ),
+            Some(BackgroundOp::Clear {})
+        );
+        for ev in ["Stop", "SessionEnd", "PreToolUse", "Interrupt"] {
+            assert_eq!(
+                background_op(
+                    "codex",
+                    &json!({"hook_event_name":ev,"background_tasks":[]})
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn only_local_orch_panes_report() {
+        assert_eq!(local_pane(Some("orch:p12")), Some("p12"));
+        for p in [
+            None,
+            Some("herdr:w1:p1"),
+            Some("orch:x1"),
+            Some("orch:p"),
+            Some("p1"),
+        ] {
+            assert_eq!(local_pane(p), None);
         }
     }
 }

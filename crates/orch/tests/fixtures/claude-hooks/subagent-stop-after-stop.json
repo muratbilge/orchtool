@@ -1,0 +1,26 @@
+{
+ "session_id": "5cfb0a86-49eb-4faa-82cb-018199c6e3db",
+ "transcript_path": "/home/u/.claude/projects/x/session.jsonl",
+ "cwd": "/tmp/cap",
+ "prompt_id": "70f70e18-7e90-417e-87f0-da2aef0e23d1",
+ "permission_mode": "default",
+ "agent_id": "a7ed05a9afff2ea30",
+ "agent_type": "general-purpose",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "SubagentStop",
+ "stop_hook_active": false,
+ "agent_transcript_path": "/home/u/.claude/projects/x/subagents/agent.jsonl",
+ "last_assistant_message": "DONE",
+ "background_tasks": [
+  {
+   "id": "a7ed05a9afff2ea30",
+   "type": "subagent",
+   "status": "running",
+   "description": "Sleep 12 seconds",
+   "agent_type": "general-purpose"
+  }
+ ],
+ "session_crons": []
+}

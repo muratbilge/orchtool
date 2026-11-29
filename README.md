@@ -108,7 +108,8 @@ Rust stable via rustup with rustfmt and clippy (`rust-toolchain.toml`). The scri
 - **Claude Code:** `orch hook` as the hook entry point registers the agent and keeps its status current; the MCP
   server gives it the bus tools. A pane without hooks is still listed, from its screen. Setup, in
   `~/.claude/settings.json` (the same entry for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
-  `Notification` and `Stop`; the hook never fails):
+  `Notification`, `Stop`, and — for background work — `SubagentStart`, `SubagentStop` and `SessionEnd`; the hook
+  never fails):
 
   ```json
   "hooks": {
@@ -118,6 +119,17 @@ Rust stable via rustup with rustfmt and clippy (`rust-toolchain.toml`). The scri
 
   and the MCP server: `claude mcp add --scope user orch -- orch-mcp`. Set `ORCH_AGENT=<name>` before starting an
   agent to give it a fixed name on the bus.
+
+  **Background work:** a Claude Code session sitting at its prompt while background subagents or background
+  shell commands run is `idle` (it takes input) but not done. The hook reports that work for its pane:
+  `SubagentStart` adds the subagent, `Stop` and `SubagentStop` replace the pane's set with Claude's
+  `background_tasks` snapshot (entries still running; the stopping subagent itself is left out), `SessionStart`
+  (startup/resume) and `SessionEnd` clear it. orchd keeps it in memory per pane (gone with the pane; at most 32
+  tasks, entries never ended expire after 24 h) and accepts it only from the pane's own process tree. It shows
+  as `idle +2` (`orch agents`), a `background:` line under the pane (`orch ls`), `background` in pane rows, agent
+  rows and `orch watch`, and in the TUI as ◐ with `+N` next to the agent. `orch ws sleep` refuses (exit 15) while
+  a pane has some (`--force` sleeps; the agent's wake note is the interrupted one), and a restart nudges such an
+  agent like a working one. Without the three extra hook events only `Stop` reports (it carries the snapshot).
 - **Codex 0.166.0 (exact resume):** use `codex --no-daemon` in orch panes. The shared
   app-server runs hooks with its own environment, not the individual TUI's `ORCH_PANE`.
   orch refuses a session report unless the reporting process is in that pane's process tree.
@@ -131,6 +143,12 @@ Rust stable via rustup with rustfmt and clippy (`rust-toolchain.toml`). The scri
   ```json
   { "hooks": [{ "type": "command", "command": "/home/murat/.local/bin/orch hook --kind codex", "timeout": 5 }] }
   ```
+
+  For background work (sub-agents), add the same command to `hooks.SubagentStart` and `hooks.SubagentStop`
+  (it reports the sub-agent's start / end for the pane; `SessionStart` also clears the pane's set). Codex sends
+  no snapshot of its background work, so a missed `SubagentStop` stays listed until the session restarts or
+  24 h pass. **Unverified:** written from the Codex hooks documentation; no real Codex sub-agent payload has
+  been seen by orch yet. orchd takes these reports only from a `--no-daemon` Codex in that pane's process tree.
 
   Ensure `[features] hooks = true` in `~/.codex/config.toml` (already enabled on this machine).
   Review/trust the new command in Codex `/hooks`; do not copy another hook's trust hash or bypass

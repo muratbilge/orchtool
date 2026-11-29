@@ -1,0 +1,18 @@
+{
+ "session_id": "d50ad9b8-c655-4620-85b1-1fbded03a881",
+ "transcript_path": "/home/u/.claude/projects/x/session.jsonl",
+ "cwd": "/tmp/cap",
+ "prompt_id": "f2baad5d-cbb1-4bf0-bad7-4d9ec6471ffb",
+ "permission_mode": "default",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Bash",
+ "tool_input": {
+  "command": "sleep 20",
+  "description": "Sleep 20 seconds in background",
+  "run_in_background": true
+ },
+ "tool_use_id": "toolu_01GZP3ou4ipWNwZVrB6GTxTN"
+}

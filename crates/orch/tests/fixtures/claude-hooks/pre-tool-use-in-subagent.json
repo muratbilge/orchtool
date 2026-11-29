@@ -1,0 +1,19 @@
+{
+ "session_id": "5cfb0a86-49eb-4faa-82cb-018199c6e3db",
+ "transcript_path": "/home/u/.claude/projects/x/session.jsonl",
+ "cwd": "/tmp/cap",
+ "prompt_id": "70f70e18-7e90-417e-87f0-da2aef0e23d1",
+ "permission_mode": "default",
+ "agent_id": "a7ed05a9afff2ea30",
+ "agent_type": "general-purpose",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Bash",
+ "tool_input": {
+  "command": "sleep 12",
+  "description": "Sleep for 12 seconds in the foreground"
+ },
+ "tool_use_id": "toolu_01HGRqp1Brm46zqpv49U9xTc"
+}

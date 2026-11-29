@@ -443,6 +443,9 @@ async fn run(cli: Cli) -> Result<()> {
                     format!("{}x{}", p.cols, p.rows),
                     p.argv.join(" ")
                 );
+                if !p.background.is_empty() {
+                    println!("      {}", bus::background_line(&p.background));
+                }
             }
             let s: orch_proto::layout::Session =
                 serde_json::from_value(conn.request(&Request::UiGet {}).await?)?;
