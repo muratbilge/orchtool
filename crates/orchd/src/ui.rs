@@ -15,6 +15,8 @@ use std::time::Duration;
 pub enum UiEvent {
     Panes,
     Session,
+    /// The agent rows changed outside the bus (their panes' background work).
+    Agents,
 }
 
 fn basename(path: &str) -> String {
@@ -416,7 +418,7 @@ impl Daemon {
 /// a background entry that expires changes nothing else.
 pub fn start_detector(daemon: Arc<Daemon>) {
     tokio::spawn(async move {
-        type Seen = (String, Option<String>, String, bool, usize);
+        type Seen = (String, Option<String>, String, bool, (usize, bool));
         let mut last: Vec<Seen> = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
@@ -429,7 +431,7 @@ pub fn start_detector(daemon: Arc<Daemon>) {
                 d.pane_infos()
                     .into_iter()
                     .map(|p| {
-                        let bg = p.background.len();
+                        let bg = (p.background.len(), p.background_overflow);
                         (p.id, p.agent_status, p.title, p.exit_code.is_some(), bg)
                     })
                     .collect::<Vec<_>>()
@@ -437,8 +439,14 @@ pub fn start_detector(daemon: Arc<Daemon>) {
             .await
             .unwrap_or_default();
             if now != last {
+                // Background work expired (or went with its pane): the agent rows show it too.
+                let bg = |v: &[Seen]| v.iter().map(|s| (s.0.clone(), s.4)).collect::<Vec<_>>();
+                let agents = bg(&now) != bg(&last);
                 last = now;
                 let _ = daemon.ui_events.send(UiEvent::Panes);
+                if agents {
+                    let _ = daemon.ui_events.send(UiEvent::Agents);
+                }
             }
         }
     });
@@ -486,6 +494,7 @@ pub async fn subscribe(
             ev = ui_rx.recv() => match ev {
                 Ok(UiEvent::Panes) => writer.send_body(&id, send(Event::Panes { panes: daemon.pane_infos() })).await?,
                 Ok(UiEvent::Session) => writer.send_body(&id, send(Event::Session { session: daemon.session() })).await?,
+                Ok(UiEvent::Agents) => writer.send_body(&id, send(Event::Agents { agents: daemon.agent_rows().unwrap_or_default() })).await?,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     writer.send_body(&id, send(Event::Panes { panes: daemon.pane_infos() })).await?;
                     writer.send_body(&id, send(Event::Session { session: daemon.session() })).await?;

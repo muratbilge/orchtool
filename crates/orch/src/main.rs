@@ -443,8 +443,11 @@ async fn run(cli: Cli) -> Result<()> {
                     format!("{}x{}", p.cols, p.rows),
                     p.argv.join(" ")
                 );
-                if !p.background.is_empty() {
-                    println!("      {}", bus::background_line(&p.background));
+                if !p.background.is_empty() || p.background_overflow {
+                    println!(
+                        "      {}",
+                        bus::background_line(&p.background, p.background_overflow)
+                    );
                 }
             }
             let s: orch_proto::layout::Session =

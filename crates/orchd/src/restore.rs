@@ -343,7 +343,7 @@ impl Daemon {
                 agent.as_deref(),
                 detect::detect(&screen, agent.as_deref()),
                 asking,
-                !p.background().is_empty(),
+                p.has_background(),
             );
             let process = agent.as_deref().and_then(|kind| {
                 crate::conversation::discover(

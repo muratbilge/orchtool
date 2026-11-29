@@ -400,6 +400,7 @@ fn merge(
         let mut status = a.status.clone();
         let mut limit = (Value::Null, Value::Null, true);
         let mut background = Value::Array(Vec::new());
+        let mut overflow = false;
         let (mut workspace, mut number, mut focused) = (String::new(), 0, false);
         let mut cwd = a.cwd.clone().unwrap_or_default();
         let live = match a.pane.as_deref() {
@@ -422,6 +423,7 @@ fn merge(
                         }
                         limit = limit_fields(info);
                         background = json!(info.background);
+                        overflow = info.background_overflow;
                         true
                     }
                     _ => continue, // its pane is gone
@@ -458,6 +460,7 @@ fn merge(
             "seen_ms": a.last_seen_ms - a.last_seen_ms.rem_euclid(60_000),
             "registered": true,
             "background": background,
+            "background_overflow": overflow,
         }));
     }
     for p in panes {
@@ -484,6 +487,7 @@ fn merge(
             "seen_ms": Value::Null,
             "registered": false,
             "background": p.background,
+            "background_overflow": p.background_overflow,
         }));
     }
     out
@@ -596,6 +600,7 @@ mod tests {
             limit_reset: None,
             auto_continue: true,
             background: Vec::new(),
+            background_overflow: false,
         }
     }
 
@@ -609,6 +614,7 @@ mod tests {
             status_text: None,
             last_seen_ms: seen,
             background: Vec::new(),
+            background_overflow: false,
         }
     }
 

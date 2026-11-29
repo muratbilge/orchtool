@@ -374,16 +374,23 @@ const BACKGROUND: &str = "background";
 fn shown_status(info: Option<&PaneInfo>) -> Option<&str> {
     let status = info.and_then(|i| i.agent_status.as_deref());
     match status {
-        Some("idle") if info.is_some_and(|i| !i.background.is_empty()) => Some(BACKGROUND),
+        Some("idle") if info.is_some_and(|i| !i.background.is_empty() || i.background_overflow) => {
+            Some(BACKGROUND)
+        }
         s => s,
     }
 }
 
 /// " +N" after the mark while the pane's agent has N background tasks running.
 fn background_suffix(info: Option<&PaneInfo>) -> String {
+    let more = if info.is_some_and(|i| i.background_overflow) {
+        "…"
+    } else {
+        ""
+    };
     match info.map_or(0, |i| i.background.len()) {
-        0 => String::new(),
-        n => format!(" +{n}"),
+        0 if more.is_empty() => String::new(),
+        n => format!(" +{n}{more}"),
     }
 }
 

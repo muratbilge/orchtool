@@ -258,12 +258,17 @@ meaning. Nothing in `v` changes; old Kabuk builds ignore the new keys.
   `{id, kind, label, since_ms}`. `kind` = subagent/shell/monitor/workflow/teammate/… ("other" when unknown),
   `label` = one plain line of at most 80 characters (subagent type, command or description), `since_ms` = when
   orchd first heard of it (unix ms). Count = its length. `workspaces[].background` and
-  `workspaces[].tabs[].background`: int, how many such tasks run in the panes inside. Show an idle agent with
-  background work differently from a plain idle one (the TUI: ◐ and `+N`).
-- **Pane rows** (`orch ls --json`, `pane.list`, the event stream's `panes`): `background`, same array.
-  `orch agents --json` rows carry it too (left out when empty).
+  `workspaces[].tabs[].background`: int, how many such tasks run in the panes inside.
+  `agents[].background_overflow`: bool, more background work runs than listed (orchd keeps at most 32 per
+  pane); treat it like a nonempty list. Show an idle agent with background work differently from a plain
+  idle one (the TUI: ◐ and `+N`, `+N…` with overflow).
+- **Pane rows** (`orch ls --json`, `pane.list`, the event stream's `panes`): `background` (same array) and
+  `background_overflow`. `orch agents --json` rows and the event stream's `agents` carry them too (left out when
+  empty / false); a change also sends a fresh `agents` event.
 - **Sleep:** a pane with background work is a blocker (`ws sleep` exit 15, reason
   "`<agent> has 2 background tasks running (subagent Explore, shell \`npm test\` for 3 min): they end and are not
   resumed`"); `--force` sleeps and the agent's sleeping entry has `interrupted: true`.
-- Entries never ended expire after 24 h; the set is dropped when the pane's program ends, and a slept / woken /
+- Overflow blocks a sleep as "has more background work running than orchd lists (…)". A report arriving while
+  the sleep is checked refuses it ("… (started while it was checked)", exit 15).
+- Entries no report confirmed for 24 h expire; the set is dropped when the pane's program ends, and a slept / woken /
   restarted pane starts without any.

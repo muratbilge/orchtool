@@ -1,5 +1,38 @@
 # Status
 
+## 2026-11-29 — Background work: fix round after Codex's review — Claude (Opus)
+
+- **Peer pid:** `pane.background` and `pane.session` take the reporter from the socket peer (SO_PEERCRED),
+  never the message's `reporter_pid` (kept on the wire, overwritten; unknown peer = 0 = in no tree). Through
+  `orch proxy` (`--host`) the peer is the proxy: refused. Codex's `--no-daemon` rule applies whenever the
+  report says codex, the pane's kind is codex, or a codex process runs in the pane's tree.
+- **Sleep race:** after the inspection the sleep seals each pane's set (`Background::seal`); a report accepted
+  since the inspection refuses an unforced sleep (`ws_busy`, "started while it was checked"), marks the agent
+  interrupted under `--force`; reports after the seal are refused; a sleep that does not happen unseals.
+- **Sessions:** entries are keyed by (payload `session_id`, id); set / end / clear touch only that session ("" =
+  no session id). A nested `claude -p` can't clear the outer session's work.
+- **Ordering:** ended ids are tombstoned (last 64 per pane, dropped with their session's clear) and not
+  re-added by a later snapshot; a snapshot keeps a subagent started < 10 s before. SubagentStop now sends
+  `end` then the snapshot.
+- **Bounds:** no eviction; beyond 32 entries (or 16 sessions) the session is marked `background_overflow`
+  (blocks sleep, counts for restart, shown `+N…`), cleared by a snapshot that fits or a clear. Expiry counts
+  from the last confirmation (start or a snapshot listing it); `since_ms` stays the start.
+- **Status:** a UserPromptSubmit / PreToolUse / PostToolUse carrying `agent_id` (inside a subagent) no longer
+  sets the agent `working` (real fixture `pre-tool-use-in-subagent`).
+- **Agent rows:** a background change (and an expiry the detector sees) also sends an `agents` event.
+- **Codex:** root `SessionStart` clears only for startup/resume/no source (`compact` keeps children). Known
+  limits: a child that gets a follow-up task after its first stop, and Codex background shells, are not seen.
+- **Known limits (Claude):** a background shell finishing after the session's last Stop stays listed until the
+  next Stop (the completion notification normally brings one) or 24 h; a child kept running by another stop
+  hook after its SubagentStop is not seen; a crashed session's entries stay until the pane ends or 24 h.
+- Tests: `background::tests::{sessions_own_their_entries, ended_ids_are_not_brought_back_by_a_later_snapshot,
+  a_snapshot_keeps_a_subagent_started_moments_ago, expiry_counts_from_the_last_confirmation,
+  what_does_not_fit_overflows_instead_of_vanishing, a_sealed_pane_refuses_reports}`,
+  `bus::background_tests::only_the_main_agents_own_events_set_working` (+ Codex compact),
+  `server::reporter_tests`, the server test's mixed-tree Codex and `agents` event checks, e2e
+  `a_report_during_a_sleep_is_never_lost` (fault `sleep_inspected_ms`), `a_claimed_pid_does_not_make_a_report_from_the_pane`
+  (direct and through `orch proxy`), and the main e2e now covers two sessions and the subagent status.
+
 ## 2026-11-29 — Background work per pane (subagents, background shells) — Claude (Opus)
 
 - Gap: a Claude session at its prompt with background subagents / `run_in_background` shells counted as idle;

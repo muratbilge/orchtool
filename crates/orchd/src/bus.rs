@@ -680,6 +680,7 @@ fn map_agent(r: &rusqlite::Row) -> rusqlite::Result<AgentRow> {
         status_text: r.get(5)?,
         last_seen_ms: r.get(6)?,
         background: Vec::new(),
+        background_overflow: false,
     })
 }
 

@@ -751,11 +751,11 @@ impl Daemon {
             }
             // Work the agent left running behind its prompt: an "idle" agent may still have
             // subagents or background commands that the sleep would end.
-            let background = p.background();
-            if !background.is_empty() {
+            let (background, overflow) = p.background_state();
+            if !background.is_empty() || overflow {
                 busy.push(format!(
                     "has {}: they end and are not resumed",
-                    crate::background::describe(&background, crate::background::now_ms())
+                    crate::background::describe(&background, overflow, crate::background::now_ms())
                 ));
             }
             if let Some(q) = questions
@@ -887,6 +887,46 @@ impl Daemon {
                 ),
             ));
         }
+        crate::fault::pause_at("sleep_inspected_ms").await;
+        // Seal: from here on no background report is accepted for these panes. One accepted
+        // since the inspection is caught here (unforced: busy; forced: that agent is
+        // interrupted). Unsealed again if the sleep does not happen.
+        let mut panes = panes;
+        let seal = Seal(
+            ids.iter()
+                .filter_map(|id| self.find(id).ok())
+                .collect::<Vec<_>>(),
+        );
+        let mut late = Vec::new();
+        for p in &seal.0 {
+            let (tasks, overflow) = p.background_seal();
+            if tasks.is_empty() && !overflow {
+                continue;
+            }
+            if let Some(sp) = panes.get_mut(&p.id) {
+                if !sp.interrupted {
+                    sp.interrupted = true;
+                    late.push(format!(
+                        "{} {}",
+                        sp.saved.bus_name.clone().unwrap_or_else(|| p.id.clone()),
+                        crate::background::describe(&tasks, overflow, crate::background::now_ms())
+                    ));
+                }
+            }
+        }
+        if !late.is_empty() && !force {
+            return Err(err(
+                "ws_busy",
+                format!(
+                    "{} is busy, nothing was done (--force puts it to sleep anyway):\n  {}",
+                    plan.label,
+                    late.iter()
+                        .map(|l| format!("{l} (started while it was checked)"))
+                        .collect::<Vec<_>>()
+                        .join("\n  ")
+                ),
+            ));
+        }
         let agents: Vec<String> = panes
             .values()
             .filter(|p| p.saved.agent.is_some())
@@ -945,6 +985,7 @@ impl Daemon {
                 _ => e,
             });
         }
+        seal.keep();
         crate::fault::crash_at("sleep_after_commit");
         crate::fault::pause_at("sleep_before_kill_ms").await;
         let failures = self.kill_panes(&ids).await;
@@ -1585,6 +1626,24 @@ async fn type_when_idle(d: &Daemon, pane: &Pane, text: &str) -> bool {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Panes whose background reports are refused while their workspace commits to sleep;
+/// unsealed on drop unless the sleep went through (`keep`).
+struct Seal(Vec<Arc<crate::pane::Pane>>);
+
+impl Seal {
+    fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Seal {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            p.background_unseal();
+        }
     }
 }
 

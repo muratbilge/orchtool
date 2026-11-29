@@ -61,9 +61,10 @@ pub async fn agents(conn: &mut Conn, json: bool) -> Result<()> {
     println!("NAME                       KIND     STATUS    SEEN      PANE              NOTE");
     for a in rows {
         // "idle +2": idle at its prompt, with 2 background tasks still running.
+        let more = if a.background_overflow { "…" } else { "" };
         let status = match a.background.len() {
-            0 => a.status.clone(),
-            n => format!("{} +{n}", a.status),
+            0 if more.is_empty() => a.status.clone(),
+            n => format!("{} +{n}{more}", a.status),
         };
         println!(
             "{:<26} {:<8} {:<9} {:<9} {:<17} {}",
@@ -74,15 +75,18 @@ pub async fn agents(conn: &mut Conn, json: bool) -> Result<()> {
             a.pane.unwrap_or_default(),
             a.status_text.unwrap_or_default()
         );
-        if !a.background.is_empty() {
-            println!("    {}", background_line(&a.background));
+        if !a.background.is_empty() || a.background_overflow {
+            println!(
+                "    {}",
+                background_line(&a.background, a.background_overflow)
+            );
         }
     }
     Ok(())
 }
 
 /// "background: subagent Explore (3m), shell `npm test` (12s)" for `orch ls` / `orch agents`.
-pub(crate) fn background_line(tasks: &[BackgroundTask]) -> String {
+pub(crate) fn background_line(tasks: &[BackgroundTask], overflow: bool) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
@@ -101,7 +105,12 @@ pub(crate) fn background_line(tasks: &[BackgroundTask]) -> String {
             )
         })
         .collect();
-    format!("background: {}", items.join(", "))
+    let more = if overflow {
+        " and more than orchd lists"
+    } else {
+        ""
+    };
+    format!("background: {}{more}", items.join(", "))
 }
 
 fn age(secs: i64) -> String {
@@ -371,52 +380,76 @@ fn subagent(ev: &serde_json::Value) -> Option<BackgroundTask> {
     })
 }
 
-/// What a hook event says about the pane's background work (`pane.background`), if anything.
+/// What a hook event says about the pane's background work (`pane.background`), in order;
+/// orchd applies each to the payload's session only.
 /// Claude (verified with 2.1.332, fixtures in tests/fixtures/claude-hooks): SubagentStart /
 /// SubagentStop come for background subagents too, also after the main Stop; Stop and
-/// SubagentStop carry `background_tasks`, the session's snapshot. Codex (from its docs, not
-/// seen): SubagentStart / SubagentStop with `agent_id`; no snapshot.
-fn background_op(kind: &str, ev: &serde_json::Value) -> Option<BackgroundOp> {
-    let event = ev["hook_event_name"].as_str()?;
+/// SubagentStop carry `background_tasks`, the session's snapshot (SubagentStop's still lists
+/// the stopping one: it is ended first, and orchd does not bring an ended id back).
+/// Codex 0.171.0 (from its docs and source, payloads not seen): SubagentStart when a child
+/// starts, SubagentStop at each of its turn stops; no snapshot. A compacted root keeps its
+/// children.
+fn background_ops(kind: &str, ev: &serde_json::Value) -> Vec<BackgroundOp> {
+    let Some(event) = ev["hook_event_name"].as_str() else {
+        return Vec::new();
+    };
+    let agent_id = ev["agent_id"].as_str();
+    let end = agent_id.map(|id| BackgroundOp::End { id: id.into() });
     match (kind, event) {
-        (_, "SubagentStart") => Some(BackgroundOp::Start {
-            task: subagent(ev)?,
-        }),
-        ("codex", "SubagentStop") => Some(BackgroundOp::End {
-            id: ev["agent_id"].as_str()?.into(),
-        }),
-        (_, "SubagentStop") => {
-            let id = ev["agent_id"].as_str();
-            snapshot_op(ev, id).or_else(|| Some(BackgroundOp::End { id: id?.into() }))
+        (_, "SubagentStart") => subagent(ev)
+            .map(|task| BackgroundOp::Start { task })
+            .into_iter()
+            .collect(),
+        ("codex", "SubagentStop") => end.into_iter().collect(),
+        (_, "SubagentStop") => end.into_iter().chain(snapshot_op(ev, agent_id)).collect(),
+        ("codex", "SessionStart") => {
+            matches!(ev["source"].as_str(), None | Some("startup" | "resume"))
+                .then_some(BackgroundOp::Clear {})
+                .into_iter()
+                .collect()
         }
-        ("codex", "SessionStart") => Some(BackgroundOp::Clear {}),
-        (_, "Stop") if kind != "codex" => snapshot_op(ev, None),
+        ("codex", _) => Vec::new(),
+        (_, "Stop") => snapshot_op(ev, None).into_iter().collect(),
         (_, "SessionStart") => matches!(ev["source"].as_str(), Some("startup" | "resume"))
-            .then_some(BackgroundOp::Clear {}),
-        (_, "SessionEnd") if kind != "codex" => Some(BackgroundOp::Clear {}),
-        _ => None,
+            .then_some(BackgroundOp::Clear {})
+            .into_iter()
+            .collect(),
+        (_, "SessionEnd") => vec![BackgroundOp::Clear {}],
+        _ => Vec::new(),
     }
 }
 
-/// Sends the event's background report for this pane. Quiet: a refusal (not from the pane's
-/// process tree) or an old orchd that does not know the request changes nothing.
+/// A tool or prompt event from inside a subagent (it carries `agent_id`) says nothing about
+/// the main agent's turn: it must not make the session "working".
+fn sets_working(ev: &serde_json::Value) -> bool {
+    matches!(
+        ev["hook_event_name"].as_str(),
+        Some("UserPromptSubmit" | "PreToolUse" | "PostToolUse")
+    ) && ev["agent_id"].as_str().is_none()
+}
+
+/// Sends the event's background reports for this pane. Quiet: a refusal (not from the pane's
+/// process tree, or the workspace is going to sleep) or an old orchd changes nothing.
 async fn report_background(
     conn: &mut Conn,
     kind: &str,
     pane: Option<&str>,
     ev: &serde_json::Value,
 ) {
-    let (Some(pane), Some(op)) = (local_pane(pane), background_op(kind, ev)) else {
+    let Some(pane) = local_pane(pane) else {
         return;
     };
-    let _ = conn
-        .request(&Request::PaneBackground(PaneBackground {
-            pane: pane.into(),
-            reporter_pid: std::process::id(),
-            agent: kind.into(),
-            op,
-        }))
-        .await;
+    for op in background_ops(kind, ev) {
+        let _ = conn
+            .request(&Request::PaneBackground(PaneBackground {
+                pane: pane.into(),
+                reporter_pid: std::process::id(),
+                agent: kind.into(),
+                session: ev["session_id"].as_str().unwrap_or_default().into(),
+                op,
+            }))
+            .await;
+    }
 }
 
 /// Codex lifecycle hooks identify the session explicitly, never by cwd or rollout mtime.
@@ -504,7 +537,7 @@ pub async fn hook(socket: &Path, kind: &str) {
             text: t,
         };
         match event.as_str() {
-            "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => {
+            "UserPromptSubmit" | "PreToolUse" | "PostToolUse" if sets_working(&ev) => {
                 conn.request(&status("working", None)).await.ok()?;
             }
             "SessionStart" => {
@@ -625,80 +658,91 @@ mod background_tests {
         (id.into(), kind.into(), label.into())
     }
 
+    fn one(kind: &str, ev: &serde_json::Value) -> BackgroundOp {
+        let mut ops = background_ops(kind, ev);
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        ops.remove(0)
+    }
+
+    fn end(id: &str) -> BackgroundOp {
+        BackgroundOp::End { id: id.into() }
+    }
+
     #[test]
     fn claude_payloads_map_to_background_reports() {
         assert_eq!(
-            background_op("claude", &fixture("subagent-start")),
-            Some(BackgroundOp::Start {
+            one("claude", &fixture("subagent-start")),
+            BackgroundOp::Start {
                 task: BackgroundTask {
                     id: "aa75479a9896b0b01".into(),
                     kind: "subagent".into(),
                     label: "Explore".into(),
                     since_ms: 0,
                 }
-            })
+            }
         );
-        // SubagentStop's snapshot still lists the stopping subagent as running: left out.
-        let op = background_op("claude", &fixture("subagent-stop")).unwrap();
-        assert_eq!(ids(&op), [t("bcs4mxp8s", "shell", "sleep 20")]);
-        let op = background_op("claude", &fixture("subagent-stop-after-stop")).unwrap();
-        assert_eq!(ids(&op), []);
+        // SubagentStop: that one ends, then the snapshot (which still lists it as running).
+        let ops = background_ops("claude", &fixture("subagent-stop"));
+        assert_eq!(ops[0], end("aa75479a9896b0b01"));
+        assert_eq!(ids(&ops[1]), [t("bcs4mxp8s", "shell", "sleep 20")]);
+        let ops = background_ops("claude", &fixture("subagent-stop-after-stop"));
+        assert_eq!(ops[0], end("a7ed05a9afff2ea30"));
+        assert_eq!(ids(&ops[1]), []);
         // Stop: the snapshot of what still runs behind the prompt.
-        let op = background_op("claude", &fixture("stop-shell-running")).unwrap();
+        let op = one("claude", &fixture("stop-shell-running"));
         assert_eq!(ids(&op), [t("bcs4mxp8s", "shell", "sleep 20")]);
-        let op = background_op("claude", &fixture("stop-subagent-running")).unwrap();
+        let op = one("claude", &fixture("stop-subagent-running"));
         assert_eq!(
             ids(&op),
             [t("a7ed05a9afff2ea30", "subagent", "general-purpose")]
         );
-        let op = background_op("claude", &fixture("stop-nothing-left")).unwrap();
-        assert_eq!(ids(&op), []);
+        assert_eq!(ids(&one("claude", &fixture("stop-nothing-left"))), []);
         assert_eq!(
-            background_op("claude", &fixture("session-start")),
-            Some(BackgroundOp::Clear {})
+            one("claude", &fixture("session-start")),
+            BackgroundOp::Clear {}
         );
         assert_eq!(
-            background_op("claude", &fixture("session-end")),
-            Some(BackgroundOp::Clear {})
+            one("claude", &fixture("session-end")),
+            BackgroundOp::Clear {}
         );
         // Tool events (also inside a subagent, or starting a background shell) say nothing.
-        assert_eq!(
-            background_op("claude", &fixture("pre-tool-use-in-subagent")),
-            None
-        );
-        assert_eq!(
-            background_op("claude", &fixture("pre-tool-use-background-shell")),
-            None
-        );
+        assert!(background_ops("claude", &fixture("pre-tool-use-in-subagent")).is_empty());
+        assert!(background_ops("claude", &fixture("pre-tool-use-background-shell")).is_empty());
+    }
+
+    /// A tool call inside a subagent must not make the idle main agent "working".
+    #[test]
+    fn only_the_main_agents_own_events_set_working() {
+        assert!(!sets_working(&fixture("pre-tool-use-in-subagent")));
+        assert!(sets_working(&fixture("pre-tool-use-background-shell")));
+        assert!(sets_working(
+            &json!({"hook_event_name":"UserPromptSubmit","session_id":"s"})
+        ));
+        assert!(!sets_working(
+            &json!({"hook_event_name":"PostToolUse","agent_id":"a1"})
+        ));
+        assert!(!sets_working(&fixture("stop-shell-running")));
     }
 
     #[test]
     fn claude_payloads_are_read_defensively() {
         // No snapshot: SubagentStop ends that one, Stop says nothing.
         assert_eq!(
-            background_op(
+            background_ops(
                 "claude",
                 &json!({"hook_event_name":"SubagentStop","agent_id":"a1"})
             ),
-            Some(BackgroundOp::End { id: "a1".into() })
+            [end("a1")]
         );
-        assert_eq!(
-            background_op("claude", &json!({"hook_event_name":"Stop"})),
-            None
-        );
-        assert_eq!(
-            background_op("claude", &json!({"hook_event_name":"SubagentStart"})),
-            None
-        );
+        assert!(background_ops("claude", &json!({"hook_event_name":"Stop"})).is_empty());
+        assert!(background_ops("claude", &json!({"hook_event_name":"SubagentStart"})).is_empty());
         // Compacting or clearing the conversation does not end background work.
         for source in ["compact", "clear", "fork", "other"] {
-            assert_eq!(
-                background_op(
-                    "claude",
-                    &json!({"hook_event_name":"SessionStart","source":source})
-                ),
-                None
-            );
+            assert!(background_ops(
+                "claude",
+                &json!({"hook_event_name":"SessionStart","source":source})
+            )
+            .is_empty());
         }
         // Finished entries, entries without an id, unknown kinds and statuses.
         let ev = json!({"hook_event_name":"Stop","background_tasks":[
@@ -711,9 +755,8 @@ mod background_tests {
             {"id":"f","status":"running"},
             "garbage",
         ]});
-        let op = background_op("claude", &ev).unwrap();
         assert_eq!(
-            ids(&op),
+            ids(&one("claude", &ev)),
             [
                 t("c", "monitor", "watch logs"),
                 t("d", "workflow", "wf"),
@@ -728,38 +771,41 @@ mod background_tests {
         let start = json!({"hook_event_name":"SubagentStart","session_id":"11111111-1111-4111-8111-111111111111",
             "agent_id":"sub-1","agent_type":"explorer","turn_id":"t1"});
         assert_eq!(
-            background_op("codex", &start),
-            Some(BackgroundOp::Start {
+            one("codex", &start),
+            BackgroundOp::Start {
                 task: BackgroundTask {
                     id: "sub-1".into(),
                     kind: "subagent".into(),
                     label: "explorer".into(),
                     since_ms: 0,
                 }
-            })
+            }
         );
         // A snapshot field is not a Codex thing: SubagentStop always ends just that one.
         let stop =
             json!({"hook_event_name":"SubagentStop","agent_id":"sub-1","background_tasks":[]});
-        assert_eq!(
-            background_op("codex", &stop),
-            Some(BackgroundOp::End { id: "sub-1".into() })
-        );
-        assert_eq!(
-            background_op(
+        assert_eq!(background_ops("codex", &stop), [end("sub-1")]);
+        // A new or resumed root clears its children; a compacted one keeps them.
+        for source in [Some("startup"), Some("resume"), None] {
+            let mut ev = json!({"hook_event_name":"SessionStart"});
+            if let Some(s) = source {
+                ev["source"] = json!(s);
+            }
+            assert_eq!(background_ops("codex", &ev), [BackgroundOp::Clear {}]);
+        }
+        for source in ["compact", "clear", "fork"] {
+            assert!(background_ops(
                 "codex",
-                &json!({"hook_event_name":"SessionStart","source":"resume"})
-            ),
-            Some(BackgroundOp::Clear {})
-        );
+                &json!({"hook_event_name":"SessionStart","source":source})
+            )
+            .is_empty());
+        }
         for ev in ["Stop", "SessionEnd", "PreToolUse", "Interrupt"] {
-            assert_eq!(
-                background_op(
-                    "codex",
-                    &json!({"hook_event_name":ev,"background_tasks":[]})
-                ),
-                None
-            );
+            assert!(background_ops(
+                "codex",
+                &json!({"hook_event_name":ev,"background_tasks":[]})
+            )
+            .is_empty());
         }
     }
 

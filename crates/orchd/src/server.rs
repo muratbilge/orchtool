@@ -79,10 +79,10 @@ fn from_pane_tree(p: &Pane, pid: u32) -> bool {
     })
 }
 
-/// The pane runs Codex as its own client (`--no-daemon`), not through a shared app-server.
-fn dedicated_codex(p: &Pane) -> bool {
-    let argv = p
-        .pid
+/// The argv of the Codex the pane runs (found in its process tree, else its own argv when
+/// that is `codex`); None when no Codex is there.
+fn codex_argv(p: &Pane) -> Option<Vec<String>> {
+    p.pid
         .and_then(|root| {
             crate::conversation::discover(
                 std::path::Path::new("/proc"),
@@ -101,9 +101,36 @@ fn dedicated_codex(p: &Pane) -> bool {
                         .is_some_and(|n| n == "codex")
                 })
                 .map(|_| p.argv.clone())
-        });
-    argv.as_ref()
-        .is_some_and(|args| args.iter().any(|a| a == "--no-daemon"))
+        })
+}
+
+fn no_daemon(argv: Option<&[String]>) -> bool {
+    argv.is_some_and(|args| args.iter().any(|a| a == "--no-daemon"))
+}
+
+/// The pane runs Codex as its own client (`--no-daemon`), not through a shared app-server.
+fn dedicated_codex(p: &Pane) -> bool {
+    no_daemon(codex_argv(p).as_deref())
+}
+
+/// Reports that must come from a pane's process tree name the connecting process (the socket
+/// peer), never a pid the message claims. Unknown peer → 0, which is in no tree. A connection
+/// through `orch proxy` (`--host`) has the proxy as its peer, outside every pane: refused.
+fn bind_reporter(req: Request, peer: u32) -> Request {
+    match req {
+        Request::ReportSession {
+            pane, session_id, ..
+        } => Request::ReportSession {
+            pane,
+            session_id,
+            reporter_pid: peer,
+        },
+        Request::PaneBackground(mut b) => {
+            b.reporter_pid = peer;
+            Request::PaneBackground(b)
+        }
+        other => other,
+    }
 }
 
 #[derive(Debug)]
@@ -279,7 +306,7 @@ impl Daemon {
                 continue;
             };
             if let Some(p) = panes.iter().find(|p| p.id == id) {
-                a.background = p.background();
+                (a.background, a.background_overflow) = p.background_state();
             }
         }
         Ok(rows)
@@ -326,20 +353,32 @@ impl Daemon {
             }
             Request::PaneBackground(b) => {
                 let p = self.find(b.pane.strip_prefix("orch:").unwrap_or(&b.pane))?;
-                // Codex hooks may run in a shared app-server whose ORCH_PANE belongs to another
-                // pane: as for `pane.session`, only a dedicated client counts.
-                let codex = b.agent == "codex" || p.kind().as_deref() == Some("codex");
-                if p.exit_code().is_some()
-                    || !from_pane_tree(&p, b.reporter_pid)
-                    || (codex && !dedicated_codex(&p))
-                {
-                    return Err(err(
+                let refused = || {
+                    err(
                         "background_origin",
                         "background report is not from this pane's process tree (Codex: use codex --no-daemon)",
-                    ));
+                    )
+                };
+                // Codex hooks may run in a shared app-server whose ORCH_PANE belongs to another
+                // pane: as for `pane.session`, only a dedicated client counts. The pane decides
+                // whether Codex is involved, not only what the report claims.
+                let codex_argv = codex_argv(&p);
+                let codex = b.agent == "codex"
+                    || p.kind().as_deref() == Some("codex")
+                    || codex_argv.is_some();
+                if p.exit_code().is_some()
+                    || !from_pane_tree(&p, b.reporter_pid)
+                    || (codex && !no_daemon(codex_argv.as_deref()))
+                {
+                    return Err(refused());
                 }
-                if p.background_apply(b.op) {
+                // Refused like an ended pane once its workspace committed to sleep.
+                let changed = p
+                    .background_apply(&b.session, b.op)
+                    .map_err(|_| refused())?;
+                if changed {
                     let _ = self.ui_events.send(crate::ui::UiEvent::Panes);
+                    let _ = self.ui_events.send(crate::ui::UiEvent::Agents);
                 }
                 Ok(json!({ "pane": p.id, "tasks": p.background().len() }))
             }
@@ -725,15 +764,20 @@ pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
 async fn connection(stream: UnixStream, daemon: Arc<Daemon>) -> std::io::Result<()> {
     // Same user only (the socket is 0600 too; this also covers a widened directory).
     let uid = unsafe { libc::getuid() };
-    if stream.peer_cred().map(|c| c.uid()).ok() != Some(uid) {
+    let cred = stream.peer_cred().ok();
+    if cred.map(|c| c.uid()) != Some(uid) {
         return Ok(());
     }
+    let peer = cred
+        .and_then(|c| c.pid())
+        .and_then(|p| u32::try_from(p).ok())
+        .unwrap_or(0);
     let (r, w) = stream.into_split();
     let mut reader = FrameReader::new(Box::new(r));
     let mut writer = FrameWriter::new(Box::new(w));
     while let Some(frame) = reader.next().await? {
         let req: Request = match serde_json::from_value(frame.body) {
-            Ok(r) => r,
+            Ok(r) => bind_reporter(r, peer),
             Err(e) => {
                 reply(
                     &mut writer,
@@ -1276,11 +1320,26 @@ mod background_report_tests {
         let other = pane(&["claude"]);
         let shared_codex = pane(&["codex"]);
         let codex = pane(&["codex", "--no-daemon"]);
+        // A plain shell whose tree runs a shared Codex (a real process named codex).
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", dir.join("bin/codex")).unwrap();
+        let mixed = d
+            .new_pane(NewPane {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("{} 120 & wait", dir.join("bin/codex").display()),
+                ],
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
         let start = |p: &Pane, pid: u32, agent: &str| {
             Request::PaneBackground(PaneBackground {
                 pane: format!("orch:{}", p.id),
                 reporter_pid: pid,
                 agent: agent.into(),
+                session: "s1".into(),
                 op: BackgroundOp::Start {
                     task: BackgroundTask {
                         id: "a1".into(),
@@ -1305,12 +1364,19 @@ mod background_report_tests {
         }
         assert_eq!(claude.detect(), crate::detect::Detected::Idle);
         assert!(!d.snapshot_layout().panes[&claude.id].was_working);
+        let mut ui = d.ui_events.subscribe();
         let v = d
             .handle(start(&claude, claude.pid.unwrap(), "claude"))
             .await
             .unwrap();
         assert_eq!(v["tasks"], 1);
         assert_eq!(claude.info().background[0].label, "Explore");
+        // Stream subscribers get fresh panes and agent rows.
+        let mut got = Vec::new();
+        while let Ok(e) = ui.try_recv() {
+            got.push(format!("{e:?}"));
+        }
+        assert!(got.contains(&"Panes".to_string()) && got.contains(&"Agents".to_string()));
         // Idle with background work: a restart treats it as working (it gets the note).
         assert!(d.snapshot_layout().panes[&claude.id].was_working);
         // Codex: only a dedicated client, whatever the report claims to be.
@@ -1325,6 +1391,19 @@ mod background_report_tests {
             .handle(start(&codex, other.pid.unwrap(), "codex"))
             .await
             .is_err());
+        // The pane decides: a Codex in its tree makes even a "claude" report need --no-daemon.
+        for _ in 0..200 {
+            if codex_argv(&mixed).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(codex_argv(&mixed).is_some());
+        let e = d
+            .handle(start(&mixed, mixed.pid.unwrap(), "claude"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "background_origin");
         d.handle(start(&codex, codex.pid.unwrap(), "codex"))
             .await
             .unwrap();
@@ -1350,5 +1429,52 @@ mod background_report_tests {
             .handle(start(&claude, claude.pid.unwrap(), "claude"))
             .await
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod reporter_tests {
+    use super::*;
+    use orch_proto::api::{BackgroundOp, PaneBackground};
+
+    /// The claimed pid is replaced by the connection's peer; other requests are untouched.
+    #[test]
+    fn reports_carry_the_socket_peer_not_the_claimed_pid() {
+        let r = bind_reporter(
+            Request::PaneBackground(PaneBackground {
+                pane: "p1".into(),
+                reporter_pid: 4242,
+                agent: "claude".into(),
+                session: String::new(),
+                op: BackgroundOp::Clear {},
+            }),
+            77,
+        );
+        let Request::PaneBackground(b) = r else {
+            panic!()
+        };
+        assert_eq!(b.reporter_pid, 77);
+        let r = bind_reporter(
+            Request::ReportSession {
+                pane: "p1".into(),
+                session_id: "x".into(),
+                reporter_pid: 4242,
+            },
+            0,
+        );
+        assert!(matches!(
+            r,
+            Request::ReportSession {
+                reporter_pid: 0,
+                ..
+            }
+        ));
+        assert_eq!(bind_reporter(Request::Ping {}, 1), Request::Ping {});
+        // An unknown peer (0) is in no pane's tree.
+        assert!(!crate::conversation::descendant(
+            std::path::Path::new("/proc"),
+            std::process::id(),
+            0
+        ));
     }
 }

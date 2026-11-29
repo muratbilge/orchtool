@@ -393,21 +393,52 @@ impl Pane {
         self.term.lock().unwrap().visible_text()
     }
 
-    /// Applies a `pane.background` report; true when the set changed.
-    pub fn background_apply(&self, op: orch_proto::api::BackgroundOp) -> bool {
+    /// Applies `session`'s `pane.background` report; true when what clients see changed.
+    /// Refused once the program ended or the pane's workspace commits to sleep.
+    pub fn background_apply(
+        &self,
+        session: &str,
+        op: orch_proto::api::BackgroundOp,
+    ) -> Result<bool, crate::background::Sealed> {
+        let mut b = self.background.lock().unwrap();
+        if self.exit_code().is_some() {
+            b.reset();
+            return Err(crate::background::Sealed);
+        }
+        b.apply(session, op, crate::background::now_ms())
+    }
+
+    /// The background work running now and whether there is more than listed (overflow);
+    /// none once the program exited.
+    pub fn background_state(&self) -> (Vec<orch_proto::api::BackgroundTask>, bool) {
+        let mut b = self.background.lock().unwrap();
+        if self.exit_code().is_some() {
+            b.reset();
+        }
+        let now = crate::background::now_ms();
+        (b.current(now), b.overflowing(now))
+    }
+
+    pub fn background(&self) -> Vec<orch_proto::api::BackgroundTask> {
+        self.background_state().0
+    }
+
+    /// Any background work, listed or overflowing.
+    pub fn has_background(&self) -> bool {
+        let (tasks, overflow) = self.background_state();
+        !tasks.is_empty() || overflow
+    }
+
+    /// A sleep commits: from now on reports are refused. Returns what runs at that moment.
+    pub fn background_seal(&self) -> (Vec<orch_proto::api::BackgroundTask>, bool) {
         self.background
             .lock()
             .unwrap()
-            .apply(op, crate::background::now_ms())
+            .seal(crate::background::now_ms())
     }
 
-    /// The background work running now; none once the program exited.
-    pub fn background(&self) -> Vec<orch_proto::api::BackgroundTask> {
-        let mut b = self.background.lock().unwrap();
-        if self.exit_code().is_some() {
-            b.apply(orch_proto::api::BackgroundOp::Clear {}, 0);
-        }
-        b.current(crate::background::now_ms())
+    pub fn background_unseal(&self) {
+        self.background.lock().unwrap().unseal();
     }
 
     pub fn info(&self) -> PaneInfo {
@@ -417,6 +448,7 @@ impl Pane {
             (r, c, t.title().to_string())
         };
         let exit = self.exit_code();
+        let bg = self.background_state();
         PaneInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -437,7 +469,8 @@ impl Pane {
             agent: self.agent(&self.visible_text()),
             limit_reset: crate::limits::info(&self.id).and_then(|(r, _)| r),
             auto_continue: crate::limits::auto_continue(&self.id, None),
-            background: self.background(),
+            background: bg.0,
+            background_overflow: bg.1,
             agent_status: match self.detect() {
                 Detected::None => None,
                 d => Some(

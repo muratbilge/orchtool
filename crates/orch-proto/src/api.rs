@@ -400,9 +400,13 @@ pub struct BackgroundTask {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaneBackground {
     pub pane: String,
+    /// Kept for compatibility; orchd uses the connecting process (its socket peer) instead.
     pub reporter_pid: u32,
     #[serde(default)]
     pub agent: String,
+    /// The hook payload's `session_id`: entries belong to it ("" = no session).
+    #[serde(default)]
+    pub session: String,
     #[serde(flatten)]
     pub op: BackgroundOp,
 }
@@ -436,6 +440,9 @@ pub struct AgentRow {
     /// Background work its pane reported (`pane.background`), filled by `agent.list`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<BackgroundTask>,
+    /// More than `background` lists (see `PaneInfo::background_overflow`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_overflow: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -638,6 +645,10 @@ pub struct PaneInfo {
     /// oldest first. Its own fact next to `agent_status`: an "idle" agent can have some.
     #[serde(default)]
     pub background: Vec<BackgroundTask>,
+    /// More background work runs than `background` lists (orchd's bound was reached); blocks
+    /// a sleep like a listed task.
+    #[serde(default)]
+    pub background_overflow: bool,
 }
 
 fn yes() -> bool {
@@ -722,13 +733,14 @@ mod background_wire_tests {
             pane: "orch:p3".into(),
             reporter_pid: 42,
             agent: "claude".into(),
+            session: "s1".into(),
             op: BackgroundOp::End { id: "a1".into() },
         });
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(
             v,
             json!({"method":"pane.background","params":{"pane":"orch:p3","reporter_pid":42,
-                "agent":"claude","op":"end","id":"a1"}})
+                "agent":"claude","session":"s1","op":"end","id":"a1"}})
         );
         assert_eq!(serde_json::from_value::<Request>(v).unwrap(), req);
         let set: Request = serde_json::from_value(json!({"method":"pane.background","params":{
@@ -738,6 +750,7 @@ mod background_wire_tests {
             panic!()
         };
         assert_eq!(b.agent, "");
+        assert_eq!(b.session, "");
         assert_eq!(
             b.op,
             BackgroundOp::Set {
@@ -757,7 +770,7 @@ mod background_wire_tests {
             "cwd":"/","pid":null,"state":"running","exit_code":null,"rows":1,"cols":1,
             "clients":0,"title":"","created_unix":0}))
         .unwrap();
-        assert!(pane.background.is_empty());
+        assert!(pane.background.is_empty() && !pane.background_overflow);
         let agent: AgentRow = serde_json::from_value(json!({"name":"a","kind":"claude",
             "pane":null,"cwd":null,"status":"idle","status_text":null,"last_seen_ms":0}))
         .unwrap();
