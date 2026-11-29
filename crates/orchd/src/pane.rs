@@ -393,19 +393,21 @@ impl Pane {
         self.term.lock().unwrap().visible_text()
     }
 
-    /// Applies `session`'s `pane.background` report; true when what clients see changed.
-    /// Refused once the program ended or the pane's workspace commits to sleep.
+    /// Applies `session`'s `pane.background` report made at hook time `at`; true when what
+    /// clients see changed. Nothing for a pane whose program ended.
     pub fn background_apply(
         &self,
         session: &str,
         op: orch_proto::api::BackgroundOp,
-    ) -> Result<bool, crate::background::Sealed> {
+        at: Option<i64>,
+    ) -> bool {
         let mut b = self.background.lock().unwrap();
         if self.exit_code().is_some() {
             b.reset();
-            return Err(crate::background::Sealed);
+            return false;
         }
-        b.apply(session, op, crate::background::now_ms())
+        let now = crate::background::now_ms();
+        b.apply(session, op, at.unwrap_or(now), now)
     }
 
     /// The background work running now and whether there is more than listed (overflow);
@@ -415,8 +417,7 @@ impl Pane {
         if self.exit_code().is_some() {
             b.reset();
         }
-        let now = crate::background::now_ms();
-        (b.current(now), b.overflowing(now))
+        b.state(crate::background::now_ms())
     }
 
     pub fn background(&self) -> Vec<orch_proto::api::BackgroundTask> {
@@ -427,18 +428,6 @@ impl Pane {
     pub fn has_background(&self) -> bool {
         let (tasks, overflow) = self.background_state();
         !tasks.is_empty() || overflow
-    }
-
-    /// A sleep commits: from now on reports are refused. Returns what runs at that moment.
-    pub fn background_seal(&self) -> (Vec<orch_proto::api::BackgroundTask>, bool) {
-        self.background
-            .lock()
-            .unwrap()
-            .seal(crate::background::now_ms())
-    }
-
-    pub fn background_unseal(&self) {
-        self.background.lock().unwrap().unseal();
     }
 
     pub fn info(&self) -> PaneInfo {

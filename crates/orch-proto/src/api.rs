@@ -407,6 +407,10 @@ pub struct PaneBackground {
     /// The hook payload's `session_id`: entries belong to it ("" = no session).
     #[serde(default)]
     pub session: String,
+    /// When the hook started (unix ms, its own clock): newer information wins. Missing = when
+    /// orchd received it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
     #[serde(flatten)]
     pub op: BackgroundOp,
 }
@@ -414,9 +418,12 @@ pub struct PaneBackground {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BackgroundOp {
-    /// Replace the pane's whole set (a snapshot such as Claude's `background_tasks`).
+    /// Replace the session's set (a snapshot such as Claude's `background_tasks`); `ended`:
+    /// this subagent ended (SubagentStop), applied in the same step.
     Set {
         tasks: Vec<BackgroundTask>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended: Option<String>,
     },
     Start {
         task: BackgroundTask,
@@ -734,13 +741,14 @@ mod background_wire_tests {
             reporter_pid: 42,
             agent: "claude".into(),
             session: "s1".into(),
+            at_ms: Some(7),
             op: BackgroundOp::End { id: "a1".into() },
         });
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(
             v,
             json!({"method":"pane.background","params":{"pane":"orch:p3","reporter_pid":42,
-                "agent":"claude","session":"s1","op":"end","id":"a1"}})
+                "agent":"claude","session":"s1","at_ms":7,"op":"end","id":"a1"}})
         );
         assert_eq!(serde_json::from_value::<Request>(v).unwrap(), req);
         let set: Request = serde_json::from_value(json!({"method":"pane.background","params":{
@@ -751,13 +759,15 @@ mod background_wire_tests {
         };
         assert_eq!(b.agent, "");
         assert_eq!(b.session, "");
+        assert_eq!(b.at_ms, None);
         assert_eq!(
             b.op,
             BackgroundOp::Set {
                 tasks: vec![BackgroundTask {
                     id: "x".into(),
                     ..Default::default()
-                }]
+                }],
+                ended: None,
             }
         );
     }

@@ -25,11 +25,6 @@ impl Drop for D {
 }
 
 async fn daemon(tag: &str) -> D {
-    daemon_with(tag, "").await
-}
-
-/// With failure injection (`ORCHD_FAULT`), to hold a sleep at a point.
-async fn daemon_with(tag: &str, fault: &str) -> D {
     let dir = std::env::temp_dir().join(format!(
         "orch-bg-{tag}-{}-{}",
         std::process::id(),
@@ -51,7 +46,6 @@ async fn daemon_with(tag: &str, fault: &str) -> D {
         .env_remove("ORCH_AGENT")
         .env("ORCHD_AUTOSAVE_DEBOUNCE_MS", "100")
         .env("ORCHD_AUTOSAVE_INTERVAL_MS", "200")
-        .env("ORCHD_FAULT", fault)
         .spawn()
         .unwrap();
     let d = D { child, socket, dir };
@@ -110,18 +104,8 @@ stty -echo
 printf 'Done\n⏵⏵ auto mode on (shift+tab to cycle)\n'
 while IFS= read -r line; do
     [ "$line" = quit ] && exit 0
-    case "$line" in
-    "later "*)
-        # later <seconds> <file>: the hook runs in the background after a while.
-        set -- $line
-        (sleep "$2"; '{orch}' --socket '{sock}' hook < "$3" >> '{dir}/hook-out' 2>&1
-         echo "$3" >> '{dir}/handled-later') &
-        ;;
-    *)
-        '{orch}' --socket '{sock}' hook < "$line" >> '{dir}/hook-out' 2>&1
-        echo "$line" >> '{dir}/handled'
-        ;;
-    esac
+    '{orch}' --socket '{sock}' hook < "$line" >> '{dir}/hook-out' 2>&1
+    echo "$line" >> '{dir}/handled'
 done
 "#,
         orch = orch().display(),
@@ -360,78 +344,6 @@ async fn reported_background_work_shows_and_blocks_a_sleep_until_it_ends() {
     assert!(status(&d).contains(&"working".to_string()));
 }
 
-/// The pane's background work and sleep never race: a report accepted while the workspace
-/// was inspected refuses the (unforced) sleep; one after the commit is refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_report_during_a_sleep_is_never_lost() {
-    let d = daemon_with("race", "sleep_inspected_ms=2000,sleep_before_kill_ms=2500").await;
-    let (_ws, pane) = agent_ws(&d).await;
-    let later = d.dir.join("agent/handled-later");
-    let type_line = |text: String| {
-        req(
-            &d,
-            Request::Send(SendPane {
-                pane: pane.clone(),
-                text,
-                enter: true,
-                ..Default::default()
-            }),
-        )
-    };
-    // Reported while the plan is being made (after the inspection, before the commit).
-    type_line(format!("later 0.8 {}", fixture("subagent-start")))
-        .await
-        .unwrap();
-    let out = orch_cli(&d, &["ws", "sleep", "bg"]);
-    assert_eq!(out.status.code(), Some(15));
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("started while it was checked"), "{err}");
-    assert!(std::fs::read_to_string(&later).is_ok_and(|t| t.contains("subagent-start")));
-    assert_eq!(labels(&d, &pane).await, ["subagent Explore"]);
-    // Not sealed after the refusal: reports go on.
-    hook(&d, &pane, "subagent-stop").await;
-    assert_eq!(labels(&d, &pane).await, ["shell sleep 20"]);
-    hook(&d, &pane, "stop-nothing-left").await;
-    assert!(labels(&d, &pane).await.is_empty());
-
-    // Reported after the commit (while its programs are being ended): refused.
-    type_line(format!("later 3.0 {}", fixture("stop-shell-running")))
-        .await
-        .unwrap();
-    let sleeper = std::thread::spawn({
-        let socket = d.socket.clone();
-        let home = d.dir.join("home");
-        move || {
-            Command::new(orch())
-                .arg("--socket")
-                .arg(socket)
-                .args(["ws", "sleep", "bg"])
-                .env("HOME", home)
-                .env_remove("ORCH_HOST")
-                .env_remove("ORCH_PANE")
-                .output()
-                .unwrap()
-        }
-    });
-    for _ in 0..400 {
-        if std::fs::read_to_string(&later).is_ok_and(|t| t.contains("stop-shell-running")) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(std::fs::read_to_string(&later).is_ok_and(|t| t.contains("stop-shell-running")));
-    assert!(
-        labels(&d, &pane).await.is_empty(),
-        "refused after the commit"
-    );
-    let out = sleeper.join().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// Only the connecting process counts, not the pid a message claims; through `orch proxy`
 /// (`--host`) the peer is the proxy, outside every pane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -445,6 +357,7 @@ async fn a_claimed_pid_does_not_make_a_report_from_the_pane() {
         reporter_pid: pid,
         agent: "claude".into(),
         session: String::new(),
+        at_ms: None,
         op: orch_proto::api::BackgroundOp::Clear {},
     });
     let e = req(&d, clear.clone()).await.unwrap_err();
@@ -507,6 +420,7 @@ async fn background_work_goes_with_the_pane() {
             reporter_pid: std::process::id(),
             agent: "claude".into(),
             session: String::new(),
+            at_ms: None,
             op: orch_proto::api::BackgroundOp::Clear {},
         }),
     )

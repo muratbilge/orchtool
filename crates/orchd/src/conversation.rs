@@ -127,6 +127,47 @@ pub fn descendant(proc_root: &Path, root: u32, mut child: u32) -> bool {
     false
 }
 
+/// The reporting process's own line of ancestors, from `child` up to the pane's program
+/// `root`: None when `child` is not under `root`; else the argv of the nearest ancestor that
+/// is a `codex` process (by argv[0] or executable name), if any. `root_argv` stands in for
+/// the root's own (a pane started as `codex …` may be a script).
+pub fn codex_ancestor(
+    proc_root: &Path,
+    root: u32,
+    root_argv: &[String],
+    mut child: u32,
+) -> Option<Option<Vec<String>>> {
+    let named = |s: &str| Path::new(s).file_name().is_some_and(|n| n == "codex");
+    let mut seen = HashSet::new();
+    let mut codex = None;
+    while child > 1 && seen.len() < 1024 && seen.insert(child) {
+        let dir = proc_root.join(child.to_string());
+        if codex.is_none() {
+            let argv: Vec<String> = std::fs::read(dir.join("cmdline"))
+                .unwrap_or_default()
+                .split(|b| *b == 0)
+                .filter(|b| !b.is_empty())
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect();
+            let exe = std::fs::read_link(dir.join("exe")).ok();
+            if argv.first().is_some_and(|a| named(a))
+                || exe.is_some_and(|e| e.file_name().is_some_and(|n| n == "codex"))
+            {
+                codex = Some(argv);
+            } else if child == root && root_argv.first().is_some_and(|a| named(a)) {
+                codex = Some(root_argv.to_vec());
+            }
+        }
+        if child == root {
+            return Some(codex);
+        }
+        let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        child = rest.split_whitespace().nth(1)?.parse().ok()?;
+    }
+    None
+}
+
 pub fn host_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }

@@ -268,7 +268,8 @@ meaning. Nothing in `v` changes; old Kabuk builds ignore the new keys.
 - **Sleep:** a pane with background work is a blocker (`ws sleep` exit 15, reason
   "`<agent> has 2 background tasks running (subagent Explore, shell \`npm test\` for 3 min): they end and are not
   resumed`"); `--force` sleeps and the agent's sleeping entry has `interrupted: true`.
-- Overflow blocks a sleep as "has more background work running than orchd lists (…)". A report arriving while
-  the sleep is checked refuses it ("… (started while it was checked)", exit 15).
+- Overflow blocks a sleep as "has more background work running than orchd lists (…)". Work reported after the
+  sleep's plan was made, before its programs are ended, refuses it too ("… (started while it was checked)",
+  exit 15).
 - Entries no report confirmed for 24 h expire; the set is dropped when the pane's program ends, and a slept / woken /
   restarted pane starts without any.

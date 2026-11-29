@@ -1,6 +1,40 @@
 # Status
 
+## 2026-11-29 — Background work: three rules instead of seal / grace / per-session overflow — Claude (Opus)
+
+Codex's re-check of 1236ca3 found the new Highs in the mechanisms that round added, so they are gone:
+- **Removed:** the sleep seal (`Background::seal`, the `Seal` guard, refused reports, fault point
+  `sleep_inspected_ms`): a SubagentStop sent as two requests could be split by it, and an aborted sleep lost
+  the reports it had refused, and a surviving pane stayed sealed. The 10 s grace for young subagents: it did not
+  cover shells and expired. Per-session overflow keys: unbounded and they let a 17th session in. The whole-tree
+  Codex search for attribution: an unrelated shared Codex refused Claude's hooks, a dedicated one elsewhere
+  satisfied another branch.
+- **Rule 1, one event = one report:** SubagentStop is one `set` with `ended`; orchd ends, tombstones and applies
+  the snapshot under the pane mutex.
+- **Rule 2, newer wins by the hook's clock:** every report carries `at_ms` (taken first thing in `orch hook`;
+  missing = receive time). Per session: an older `set` than the newest applied changes nothing but its `ended`;
+  `set` / `clear` never remove an entry whose own report is newer; a start older than a tombstone does not
+  reopen it. Expiry uses the last confirmation.
+- **Rule 3, no refused reports:** reports are always accepted for a live pane; the unforced sleep re-reads the
+  panes' background work right before the commit and kill and refuses ("started while it was checked"). Why
+  that is enough is in the comment there: new work only starts in a turn that is already a blocker, except a
+  SubagentStop revealing a shell, which rule 1 makes atomic.
+- **Attribution:** walk from the socket peer up to the pane's program (`conversation::codex_ancestor`); under a
+  Codex it must have `--no-daemon`, under none it must not claim codex. Also for `pane.session`.
+- **Overflow:** one pane-level marker with its time (32 entries, 16 sessions — a 17th session's report stores
+  nothing); cleared only by a newer `set`/`clear` leaving nothing listed (an `end` never clears it: it says
+  nothing about unlisted work), the pane's end or 24 h.
+- Tests: `background::tests::{a_subagent_stop_ends_it_and_reveals_the_shell_in_one_step,
+  ended_ids_are_not_brought_back_by_a_snapshot, newer_information_wins, overflow_is_cleared_only_by_newer_emptiness,
+  many_sessions_stay_bounded}` (deterministic, explicit times), `server::background_report_tests::
+  the_reporters_own_ancestors_decide_codex_or_not` (real processes: shared Codex, dedicated Codex, plain sibling),
+  `background_in` (the sleep's last check). Removed: the seal/grace/old overflow tests and the timing-based e2e
+  `a_report_during_a_sleep_is_never_lost`.
+
 ## 2026-11-29 — Background work: fix round after Codex's review — Claude (Opus)
+
+(Seal, 10 s grace, per-session overflow and whole-tree Codex attribution below were replaced the same day: see
+the entry above.)
 
 - **Peer pid:** `pane.background` and `pane.session` take the reporter from the socket peer (SO_PEERCRED),
   never the message's `reporter_pid` (kept on the wire, overwritten; unknown peer = 0 = in no tree). Through

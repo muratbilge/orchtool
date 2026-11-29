@@ -835,6 +835,24 @@ impl Daemon {
         Ok((plan, panes, ids))
     }
 
+    /// The panes among `ids` that have background work now, described.
+    pub(crate) fn background_in(&self, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter_map(|id| self.find(id).ok())
+            .filter_map(|p| {
+                let (tasks, overflow) = p.background_state();
+                (!tasks.is_empty() || overflow).then(|| {
+                    let now = crate::background::now_ms();
+                    format!(
+                        "{} has {}",
+                        p.id,
+                        crate::background::describe(&tasks, overflow, now)
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// `orch ws sleep`.
     pub async fn sleep_workspace(
         self: &Arc<Self>,
@@ -887,33 +905,14 @@ impl Daemon {
                 ),
             ));
         }
-        crate::fault::pause_at("sleep_inspected_ms").await;
-        // Seal: from here on no background report is accepted for these panes. One accepted
-        // since the inspection is caught here (unforced: busy; forced: that agent is
-        // interrupted). Unsealed again if the sleep does not happen.
-        let mut panes = panes;
-        let seal = Seal(
-            ids.iter()
-                .filter_map(|id| self.find(id).ok())
-                .collect::<Vec<_>>(),
-        );
-        let mut late = Vec::new();
-        for p in &seal.0 {
-            let (tasks, overflow) = p.background_seal();
-            if tasks.is_empty() && !overflow {
-                continue;
-            }
-            if let Some(sp) = panes.get_mut(&p.id) {
-                if !sp.interrupted {
-                    sp.interrupted = true;
-                    late.push(format!(
-                        "{} {}",
-                        sp.saved.bus_name.clone().unwrap_or_else(|| p.id.clone()),
-                        crate::background::describe(&tasks, overflow, crate::background::now_ms())
-                    ));
-                }
-            }
-        }
+        // The last check before the commit and the kill: background work reported since the
+        // inspection refuses an unforced sleep. Reports are always accepted, so this is the
+        // only check needed: new background work can only start during a turn of the main
+        // agent (working: a blocker already) or of a listed subagent (a blocker already); the
+        // only way one appears from nothing is a SubagentStop revealing a shell, which is one
+        // report (applied in one step). A report racing the kill itself comes from a process
+        // that is being ended anyway.
+        let late = self.background_in(&ids);
         if !late.is_empty() && !force {
             return Err(err(
                 "ws_busy",
@@ -985,7 +984,6 @@ impl Daemon {
                 _ => e,
             });
         }
-        seal.keep();
         crate::fault::crash_at("sleep_after_commit");
         crate::fault::pause_at("sleep_before_kill_ms").await;
         let failures = self.kill_panes(&ids).await;
@@ -1626,24 +1624,6 @@ async fn type_when_idle(d: &Daemon, pane: &Pane, text: &str) -> bool {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
-/// Panes whose background reports are refused while their workspace commits to sleep;
-/// unsealed on drop unless the sleep went through (`keep`).
-struct Seal(Vec<Arc<crate::pane::Pane>>);
-
-impl Seal {
-    fn keep(mut self) {
-        self.0.clear();
-    }
-}
-
-impl Drop for Seal {
-    fn drop(&mut self) {
-        for p in &self.0 {
-            p.background_unseal();
-        }
     }
 }
 
