@@ -108,7 +108,8 @@ Rust stable via rustup with rustfmt and clippy (`rust-toolchain.toml`). The scri
 - **Claude Code:** `orch hook` as the hook entry point registers the agent and keeps its status current; the MCP
   server gives it the bus tools. A pane without hooks is still listed, from its screen. Setup, in
   `~/.claude/settings.json` (the same entry for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
-  `Notification` and `Stop`; the hook never fails):
+  `Notification`, `Stop`, and — for background work — `SubagentStart`, `SubagentStop` and `SessionEnd`; the hook
+  never fails):
 
   ```json
   "hooks": {
@@ -118,6 +119,33 @@ Rust stable via rustup with rustfmt and clippy (`rust-toolchain.toml`). The scri
 
   and the MCP server: `claude mcp add --scope user orch -- orch-mcp`. Set `ORCH_AGENT=<name>` before starting an
   agent to give it a fixed name on the bus.
+
+  **Background work:** a Claude Code session sitting at its prompt while background subagents or background
+  shell commands run is `idle` (it takes input) but not done. The hook reports that work for its pane, per
+  session (the payload's `session_id`: a nested `claude -p` in the same pane touches only its own entries):
+  `SubagentStart` adds the subagent; `SubagentStop` is one report that ends it and applies its
+  `background_tasks` snapshot in the same step; `Stop` replaces the session's set with its snapshot (entries
+  still running); `SessionStart` (startup/resume) and `SessionEnd` clear the session's set. Newer information
+  wins by the hook's own clock (each report carries when the hook started): an older snapshot is ignored, a
+  snapshot or clear never removes an entry reported after it, and an ended id comes back only through a newer
+  start. orchd keeps it in memory per pane (gone with the pane's program), takes it only from a process in the
+  pane's own tree (the connecting socket peer, never a pid the message claims; `--host` / `orch proxy` can't
+  report), keeps at most 32 entries and 16 sessions per pane — what does not fit marks the pane as having more
+  than listed (`background_overflow`), which blocks like a listed task until a newer snapshot leaves nothing
+  listed — and drops an entry no report confirmed for 24 h.
+  It shows as `idle +2` (`+2…` with overflow) in `orch agents`, a `background:` line under the pane in
+  `orch ls`, `background` / `background_overflow` in pane rows, agent rows and `orch watch`, and in the TUI as ◐
+  with `+N` next to the agent. A tool call inside a subagent (its payload carries `agent_id`) does not make the
+  agent `working`. `orch ws sleep` refuses (exit 15) while a pane has some, checked again just before the
+  programs are ended ("started while it was checked"); `--force` sleeps and the agent's wake note is the
+  interrupted one. A restart nudges such an agent like a working one. Without the three extra
+  hook events only `Stop` reports (it carries the snapshot). Known limits: a background shell that finishes
+  after the session's last `Stop` stays listed until the next turn's `Stop` (Claude's completion notification
+  normally starts one) or 24 h; a subagent kept running by another stop hook after its `SubagentStop` is not
+  seen; a session that crashed (no `SessionEnd`) keeps its entries until the pane ends or 24 h; reports are
+  ordered by the hook process's start time in ms, so two hooks whose processes start in the opposite order of
+  their payloads can still mis-order a snapshot (a blocker can then be missed until the next snapshot, or stay
+  until the next snapshot / 24 h; `--force` overrides).
 - **Codex 0.166.0 (exact resume):** use `codex --no-daemon` in orch panes. The shared
   app-server runs hooks with its own environment, not the individual TUI's `ORCH_PANE`.
   orch refuses a session report unless the reporting process is in that pane's process tree.
@@ -131,6 +159,18 @@ Rust stable via rustup with rustfmt and clippy (`rust-toolchain.toml`). The scri
   ```json
   { "hooks": [{ "type": "command", "command": "/home/murat/.local/bin/orch hook --kind codex", "timeout": 5 }] }
   ```
+
+  For background work (sub-agents), add the same command to `hooks.SubagentStart` and `hooks.SubagentStop`.
+  A Codex root can sit idle at its prompt while a spawned child runs (its screen shows only "• Started
+  `<name>`"); the hook reports the child's start and its stop for the pane, and a root `SessionStart` with
+  source startup/resume (or none) clears that session's children (`compact` keeps them). Codex sends no
+  snapshot. Known limits (Codex 0.171.0, from its docs and source; no real Codex child payload has been seen
+  by orch yet): a child gets `SubagentStart` only when it starts and `SubagentStop` at each of its turn
+  stops, so **a child that gets a follow-up task after its first stop is not seen**, and **Codex background
+  shells are not seen** at all. A missed stop stays listed until the session restarts or 24 h pass. orchd
+  decides by the reporting hook's own ancestors: under a Codex process it is Codex's report and that Codex
+  must run with `--no-daemon`; a hook under no Codex is accepted (other Codex processes in the pane do not
+  matter) unless it claims to be Codex. `pane.session` uses the same rule.
 
   Ensure `[features] hooks = true` in `~/.codex/config.toml` (already enabled on this machine).
   Review/trust the new command in Codex `/hooks`; do not copy another hook's trust hash or bypass

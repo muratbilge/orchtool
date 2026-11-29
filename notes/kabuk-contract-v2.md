@@ -247,3 +247,29 @@ automatic sleep and partial wake that followed were removed again the same day: 
   …"), and in thread `limits` for a limited agent continued after a wake.
 - **Fixture:** `crates/orch/tests/fixtures/watch-v1.json` has one sleeping workspace; copy it into Kabuk
   (`app/src/test/resources/orch-watch.json`) the same day.
+
+## Background work (2026-11-29, additive)
+
+An agent can sit at its prompt (`idle`: it takes input) while background subagents or background shell commands
+it started still run. Its hooks report them (`pane.background`, see README "Background work"); `status` keeps its
+meaning. Nothing in `v` changes; old Kabuk builds ignore the new keys.
+
+- **Stream:** `agents[].background`: array, oldest first, `[]` when none (also for herdr and pane-less agents):
+  `{id, kind, label, since_ms}`. `kind` = subagent/shell/monitor/workflow/teammate/… ("other" when unknown),
+  `label` = one plain line of at most 80 characters (subagent type, command or description), `since_ms` = when
+  orchd first heard of it (unix ms). Count = its length. `workspaces[].background` and
+  `workspaces[].tabs[].background`: int, how many such tasks run in the panes inside.
+  `agents[].background_overflow`: bool, more background work runs than listed (orchd keeps at most 32 per
+  pane); treat it like a nonempty list. Show an idle agent with background work differently from a plain
+  idle one (the TUI: ◐ and `+N`, `+N…` with overflow).
+- **Pane rows** (`orch ls --json`, `pane.list`, the event stream's `panes`): `background` (same array) and
+  `background_overflow`. `orch agents --json` rows and the event stream's `agents` carry them too (left out when
+  empty / false); a change also sends a fresh `agents` event.
+- **Sleep:** a pane with background work is a blocker (`ws sleep` exit 15, reason
+  "`<agent> has 2 background tasks running (subagent Explore, shell \`npm test\` for 3 min): they end and are not
+  resumed`"); `--force` sleeps and the agent's sleeping entry has `interrupted: true`.
+- Overflow blocks a sleep as "has more background work running than orchd lists (…)". Work reported after the
+  sleep's plan was made, before its programs are ended, refuses it too ("… (started while it was checked)",
+  exit 15).
+- Entries no report confirmed for 24 h expire; the set is dropped when the pane's program ends, and a slept / woken /
+  restarted pane starts without any.

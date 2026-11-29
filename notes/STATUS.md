@@ -1,5 +1,117 @@
 # Status
 
+## 2026-11-29 — Background work: three rules instead of seal / grace / per-session overflow — Claude (Opus)
+
+Codex's re-check of 1236ca3 found the new Highs in the mechanisms that round added, so they are gone:
+- **Removed:** the sleep seal (`Background::seal`, the `Seal` guard, refused reports, fault point
+  `sleep_inspected_ms`): a SubagentStop sent as two requests could be split by it, and an aborted sleep lost
+  the reports it had refused, and a surviving pane stayed sealed. The 10 s grace for young subagents: it did not
+  cover shells and expired. Per-session overflow keys: unbounded and they let a 17th session in. The whole-tree
+  Codex search for attribution: an unrelated shared Codex refused Claude's hooks, a dedicated one elsewhere
+  satisfied another branch.
+- **Rule 1, one event = one report:** SubagentStop is one `set` with `ended`; orchd ends, tombstones and applies
+  the snapshot under the pane mutex.
+- **Rule 2, newer wins by the hook's clock:** every report carries `at_ms` (taken first thing in `orch hook`;
+  missing = receive time). Per session: an older `set` than the newest applied changes nothing but its `ended`;
+  `set` / `clear` never remove an entry whose own report is newer; a start older than a tombstone does not
+  reopen it. Expiry uses the last confirmation.
+- **Rule 3, no refused reports:** reports are always accepted for a live pane; the unforced sleep re-reads the
+  panes' background work right before the commit and kill and refuses ("started while it was checked"). Why
+  that is enough is in the comment there: new work only starts in a turn that is already a blocker, except a
+  SubagentStop revealing a shell, which rule 1 makes atomic.
+- **Attribution:** walk from the socket peer up to the pane's program (`conversation::codex_ancestor`); under a
+  Codex it must have `--no-daemon`, under none it must not claim codex. Also for `pane.session`.
+- **Overflow:** one pane-level marker with its time (32 entries, 16 sessions — a 17th session's report stores
+  nothing); cleared only by a newer `set`/`clear` leaving nothing listed (an `end` never clears it: it says
+  nothing about unlisted work), the pane's end or 24 h.
+- Final check (Codex, 8d2a0f4) fixed as conditions: overflow belongs to the session that caused it; ties keep,
+  never drop (a same-time snapshot is merged); an older end neither removes nor tombstones a newer run; a start
+  older than its session's last clear is ignored; an empty report never sets the overflow marker. The sleep's
+  last-check comment no longer claims a guarantee.
+- **Known limits:** reports are ordered by the hook process's start time in ms; two hooks whose processes start
+  in the opposite order of their payloads can still mis-order a snapshot (a blocker can then be missed until the
+  next snapshot, or stay until the next snapshot / 24 h; `--force` overrides). An agent turning "working" after
+  the sleep's inspection, or work starting between its last check and the kill, is not caught (as before).
+- Tests: `background::tests::{a_subagent_stop_ends_it_and_reveals_the_shell_in_one_step,
+  ended_ids_are_not_brought_back_by_a_snapshot, newer_information_wins, overflow_is_cleared_only_by_newer_emptiness,
+  many_sessions_stay_bounded}` (deterministic, explicit times), `server::background_report_tests::
+  the_reporters_own_ancestors_decide_codex_or_not` (real processes: shared Codex, dedicated Codex, plain sibling),
+  `background_in` (the sleep's last check). Removed: the seal/grace/old overflow tests and the timing-based e2e
+  `a_report_during_a_sleep_is_never_lost`.
+
+## 2026-11-29 — Background work: fix round after Codex's review — Claude (Opus)
+
+(Seal, 10 s grace, per-session overflow and whole-tree Codex attribution below were replaced the same day: see
+the entry above.)
+
+- **Peer pid:** `pane.background` and `pane.session` take the reporter from the socket peer (SO_PEERCRED),
+  never the message's `reporter_pid` (kept on the wire, overwritten; unknown peer = 0 = in no tree). Through
+  `orch proxy` (`--host`) the peer is the proxy: refused. Codex's `--no-daemon` rule applies whenever the
+  report says codex, the pane's kind is codex, or a codex process runs in the pane's tree.
+- **Sleep race:** after the inspection the sleep seals each pane's set (`Background::seal`); a report accepted
+  since the inspection refuses an unforced sleep (`ws_busy`, "started while it was checked"), marks the agent
+  interrupted under `--force`; reports after the seal are refused; a sleep that does not happen unseals.
+- **Sessions:** entries are keyed by (payload `session_id`, id); set / end / clear touch only that session ("" =
+  no session id). A nested `claude -p` can't clear the outer session's work.
+- **Ordering:** ended ids are tombstoned (last 64 per pane, dropped with their session's clear) and not
+  re-added by a later snapshot; a snapshot keeps a subagent started < 10 s before. SubagentStop now sends
+  `end` then the snapshot.
+- **Bounds:** no eviction; beyond 32 entries (or 16 sessions) the session is marked `background_overflow`
+  (blocks sleep, counts for restart, shown `+N…`), cleared by a snapshot that fits or a clear. Expiry counts
+  from the last confirmation (start or a snapshot listing it); `since_ms` stays the start.
+- **Status:** a UserPromptSubmit / PreToolUse / PostToolUse carrying `agent_id` (inside a subagent) no longer
+  sets the agent `working` (real fixture `pre-tool-use-in-subagent`).
+- **Agent rows:** a background change (and an expiry the detector sees) also sends an `agents` event.
+- **Codex:** root `SessionStart` clears only for startup/resume/no source (`compact` keeps children). Known
+  limits: a child that gets a follow-up task after its first stop, and Codex background shells, are not seen.
+- **Known limits (Claude):** a background shell finishing after the session's last Stop stays listed until the
+  next Stop (the completion notification normally brings one) or 24 h; a child kept running by another stop
+  hook after its SubagentStop is not seen; a crashed session's entries stay until the pane ends or 24 h.
+- Tests: `background::tests::{sessions_own_their_entries, ended_ids_are_not_brought_back_by_a_later_snapshot,
+  a_snapshot_keeps_a_subagent_started_moments_ago, expiry_counts_from_the_last_confirmation,
+  what_does_not_fit_overflows_instead_of_vanishing, a_sealed_pane_refuses_reports}`,
+  `bus::background_tests::only_the_main_agents_own_events_set_working` (+ Codex compact),
+  `server::reporter_tests`, the server test's mixed-tree Codex and `agents` event checks, e2e
+  `a_report_during_a_sleep_is_never_lost` (fault `sleep_inspected_ms`), `a_claimed_pid_does_not_make_a_report_from_the_pane`
+  (direct and through `orch proxy`), and the main e2e now covers two sessions and the subagent status.
+
+## 2026-11-29 — Background work per pane (subagents, background shells) — Claude (Opus)
+
+- Gap: a Claude session at its prompt with background subagents / `run_in_background` shells counted as idle;
+  `ws sleep` ended that work silently. Now the hook reports it (`pane.background {pane, reporter_pid, agent, op:
+  set|start|end|clear}`), orchd keeps it per pane in memory (`background.rs`: ≤ 32 tasks, ids ≤ 128 bytes, labels
+  one clean line ≤ 80 chars, expiry 24 h, gone with the pane's program; sleep / wake / restart make new panes),
+  and accepts it only from the pane's process tree (Codex: also only a `--no-daemon` client, as `pane.session`).
+- Shown additively: `PaneInfo.background`, `AgentRow.background` (`agent.list`, event stream),
+  `orch watch` `agents[].background` + `workspaces[].background` / `tabs[].background` (contract note §
+  "Background work"), `orch agents` (`idle +2` and a `background:` line), `orch ls`, TUI ◐ `+N`. Status strings
+  keep their meaning.
+- `ws sleep`: blocker "has N background task(s) running (…): they end and are not resumed"; `--force` marks the
+  agent interrupted. Restart / autosave: an idle agent with background work is `was_working` (gets the note);
+  `RESTART_NOTE` now also names background work.
+- **Verified with real Claude Code 2.1.332** (two `claude -p --model haiku` runs with hooks logging stdin;
+  trimmed payloads in `crates/orch/tests/fixtures/claude-hooks/`): `SubagentStart` fires for a background
+  subagent (before the Agent tool's PostToolUse); `SubagentStop` fires when it ends, also after the main `Stop`;
+  `Stop` and `SubagentStop` carry `background_tasks` (`{id, type: subagent|shell, status, description,
+  agent_type? | command?}`) plus `session_crons`; **`SubagentStop`'s snapshot still lists the stopping subagent as
+  `running`** (the hook leaves it out); a background shell has no end hook, the next `Stop` (after its
+  completion notification) no longer lists it; tool events inside a subagent carry `agent_id` / `agent_type`;
+  `SessionEnd.reason` was `other` (headless). Only status `running` was seen; anything not known to be
+  finished counts as running.
+- **Not verified:** the interactive TUI (only headless `-p`); other `type`s (monitor/workflow/teammate) and
+  status values; `SessionStart` source clear/compact (left alone: they keep the set). **Codex half entirely
+  unverified** (SubagentStart/SubagentStop from the docs; its hooks need Murat's trust in `/hooks`; the README
+  lists the entries to add). Not wired in `~/.claude/settings.json` / `~/.codex/hooks.json` yet (Murat).
+- Note: tool events inside a background subagent still set the bus status `working` (unchanged behaviour), so
+  the phone may show such an agent as working while its screen is idle.
+- Tests: `background::tests::*` (set/start/end/clear, expiry, bounds), `bus::background_tests::*` (real
+  fixtures → ops, defensive parsing, Codex mapping, local pane only), `server::background_report_tests`
+  (process-tree and Codex `--no-daemon` rejection, agent rows, exit, `was_working`), `restore` eligibility,
+  `watch::tests::background_work_goes_to_the_agent_and_its_workspace`, orch-proto wire / old-row tests, and
+  e2e `tests/background.rs` (a fake Claude runs the real `orch hook` with the fixtures: pane row, event stream,
+  `orch agents/ls/watch`, sleep exit 15 with the reason, `set []` / SubagentStop / SessionEnd unblock,
+  `--force` → interrupted, outside reporter refused, pane exit clears).
+
 ## 2026-11-23 — Sleep: the note can't join the pane title — Claude (Opus, for Codex)
 
 - Codex's review (c): `Pane::show` fed the note into the live parser after the PTY reader had started, so a

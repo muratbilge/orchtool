@@ -1,0 +1,23 @@
+{
+ "session_id": "d50ad9b8-c655-4620-85b1-1fbded03a881",
+ "transcript_path": "/home/u/.claude/projects/x/session.jsonl",
+ "cwd": "/tmp/cap",
+ "prompt_id": "f2baad5d-cbb1-4bf0-bad7-4d9ec6471ffb",
+ "permission_mode": "default",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "Stop",
+ "stop_hook_active": false,
+ "last_assistant_message": "Started both in the background:\n\n- **Explore subagent** (`co",
+ "background_tasks": [
+  {
+   "id": "bcs4mxp8s",
+   "type": "shell",
+   "status": "running",
+   "description": "Sleep 20 seconds in background",
+   "command": "sleep 20"
+  }
+ ],
+ "session_crons": []
+}

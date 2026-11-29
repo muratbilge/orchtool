@@ -1,0 +1,33 @@
+{
+ "session_id": "d50ad9b8-c655-4620-85b1-1fbded03a881",
+ "transcript_path": "/home/u/.claude/projects/x/session.jsonl",
+ "cwd": "/tmp/cap",
+ "prompt_id": "f2baad5d-cbb1-4bf0-bad7-4d9ec6471ffb",
+ "permission_mode": "default",
+ "agent_id": "aa75479a9896b0b01",
+ "agent_type": "Explore",
+ "effort": {
+  "level": "medium"
+ },
+ "hook_event_name": "SubagentStop",
+ "stop_hook_active": false,
+ "agent_transcript_path": "/home/u/.claude/projects/x/subagents/agent.jsonl",
+ "last_assistant_message": "1, 2, 3. OK",
+ "background_tasks": [
+  {
+   "id": "aa75479a9896b0b01",
+   "type": "subagent",
+   "status": "running",
+   "description": "Count to three reply OK",
+   "agent_type": "Explore"
+  },
+  {
+   "id": "bcs4mxp8s",
+   "type": "shell",
+   "status": "running",
+   "description": "Sleep 20 seconds in background",
+   "command": "sleep 20"
+  }
+ ],
+ "session_crons": []
+}

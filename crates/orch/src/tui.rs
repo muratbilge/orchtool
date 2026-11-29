@@ -367,8 +367,36 @@ fn finish(guard: RawGuard, result: Result<()>) -> Result<()> {
     std::process::exit(0);
 }
 
+/// An idle agent that reported background work still running (its own mark, never plain ○).
+const BACKGROUND: &str = "background";
+
+/// The status a pane's mark shows: "idle" with background work becomes [`BACKGROUND`].
+fn shown_status(info: Option<&PaneInfo>) -> Option<&str> {
+    let status = info.and_then(|i| i.agent_status.as_deref());
+    match status {
+        Some("idle") if info.is_some_and(|i| !i.background.is_empty() || i.background_overflow) => {
+            Some(BACKGROUND)
+        }
+        s => s,
+    }
+}
+
+/// " +N" after the mark while the pane's agent has N background tasks running.
+fn background_suffix(info: Option<&PaneInfo>) -> String {
+    let more = if info.is_some_and(|i| i.background_overflow) {
+        "…"
+    } else {
+        ""
+    };
+    match info.map_or(0, |i| i.background.len()) {
+        0 if more.is_empty() => String::new(),
+        n => format!(" +{n}{more}"),
+    }
+}
+
 fn status_mark(status: Option<&str>) -> (&'static str, Color) {
     match status {
+        Some(BACKGROUND) => ("◐", Color::Cyan),
         Some("working") => ("●", Color::Yellow),
         Some("blocked") => ("⚠", Color::Red),
         Some("idle") => ("○", Color::Green),
@@ -1960,7 +1988,8 @@ impl App {
         for (pane, rect) in self.pane_rects() {
             let is_focus = focused.as_deref() == Some(pane.as_str());
             let info = self.panes.get(&pane);
-            let (mark, color) = status_mark(info.and_then(|i| i.agent_status.as_deref()));
+            let (mark, color) = status_mark(shown_status(info));
+            let mark = format!("{mark}{}", background_suffix(info));
             let name = info
                 .and_then(|i| i.name.clone())
                 .or_else(|| info.and_then(|i| i.agent.clone()))
@@ -2079,9 +2108,10 @@ impl App {
         let mut best: Option<&'static str> = None;
         for t in &w.tabs {
             for p in t.root.panes() {
-                match self.panes.get(&p).and_then(|i| i.agent_status.as_deref()) {
+                match shown_status(self.panes.get(&p)) {
                     Some("blocked") => return Some("blocked"),
                     Some("working") => best = Some("working"),
+                    Some(BACKGROUND) if best != Some("working") => best = Some(BACKGROUND),
                     Some("idle") if best.is_none() => best = Some("idle"),
                     _ => {}
                 }
@@ -2155,11 +2185,16 @@ impl App {
             if let Some(b) = bus {
                 shown.push(b.name.clone());
             }
-            let (mark, color) = status_mark(p.agent_status.as_deref());
+            let (mark, color) = status_mark(shown_status(Some(p)));
+            let bg = background_suffix(Some(p));
             lines.push((
                 Line::from(vec![
                     Span::styled(format!(" {mark} "), Style::default().fg(color)),
-                    Span::raw(truncate(&name, (width as usize).saturating_sub(4))),
+                    Span::raw(truncate(
+                        &name,
+                        (width as usize).saturating_sub(4 + bg.chars().count()),
+                    )),
+                    Span::styled(bg, Style::default().fg(color)),
                 ]),
                 Some(Hit::Pane(p.id.clone())),
             ));
@@ -2272,8 +2307,18 @@ impl App {
         let idle = self
             .panes
             .values()
-            .filter(|p| p.agent_status.as_deref() == Some("idle"))
+            .filter(|p| shown_status(Some(p)) == Some("idle"))
             .count();
+        let background = self
+            .panes
+            .values()
+            .filter(|p| shown_status(Some(p)) == Some(BACKGROUND))
+            .count();
+        let background = if background > 0 {
+            format!("◐ {background}  ")
+        } else {
+            String::new()
+        };
         let clock = {
             let t = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2291,7 +2336,10 @@ impl App {
             ));
         }
         right.push((
-            Span::styled(format!("● {working}  ○ {idle}  {clock}  "), base),
+            Span::styled(
+                format!("● {working}  {background}○ {idle}  {clock}  "),
+                base,
+            ),
             None,
         ));
         right.push((

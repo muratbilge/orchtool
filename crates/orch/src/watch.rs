@@ -243,6 +243,15 @@ fn workspaces(session: &Session, panes: &[PaneInfo]) -> Vec<Value> {
         .iter()
         .map(|p| (p.id.as_str(), p.agent_status.as_deref()))
         .collect();
+    let background: HashMap<&str, usize> = panes
+        .iter()
+        .map(|p| (p.id.as_str(), p.background.len()))
+        .collect();
+    let count = |ps: &[String]| -> usize {
+        ps.iter()
+            .map(|p| background.get(p.as_str()).copied().unwrap_or(0))
+            .sum()
+    };
     let shown = session
         .raised
         .as_ref()
@@ -267,6 +276,7 @@ fn workspaces(session: &Session, panes: &[PaneInfo]) -> Vec<Value> {
                         "focus": if t.focus.is_empty() { Value::Null } else { json!(format!("orch:{}", t.focus)) },
                         "zoomed": t.zoomed,
                         "status": worst(ps.iter().map(|p| status.get(p.as_str()).copied().flatten())),
+                        "background": count(&ps),
                     })
                 })
                 .collect();
@@ -277,6 +287,7 @@ fn workspaces(session: &Session, panes: &[PaneInfo]) -> Vec<Value> {
                 "label": w.label,
                 "cwd": w.cwd,
                 "status": worst(all.iter().map(|p| status.get(p.as_str()).copied().flatten())),
+                "background": count(&all),
                 "shown": shown == Some(w.id.as_str()),
                 "active_tab": w.active_tab.min(w.tabs.len().saturating_sub(1)),
                 "tabs": tabs,
@@ -388,6 +399,8 @@ fn merge(
     for a in agents {
         let mut status = a.status.clone();
         let mut limit = (Value::Null, Value::Null, true);
+        let mut background = Value::Array(Vec::new());
+        let mut overflow = false;
         let (mut workspace, mut number, mut focused) = (String::new(), 0, false);
         let mut cwd = a.cwd.clone().unwrap_or_default();
         let live = match a.pane.as_deref() {
@@ -409,6 +422,8 @@ fn merge(
                             _ => {}
                         }
                         limit = limit_fields(info);
+                        background = json!(info.background);
+                        overflow = info.background_overflow;
                         true
                     }
                     _ => continue, // its pane is gone
@@ -444,6 +459,8 @@ fn merge(
             // the line differ (and go to the phone) about once a second for nothing.
             "seen_ms": a.last_seen_ms - a.last_seen_ms.rem_euclid(60_000),
             "registered": true,
+            "background": background,
+            "background_overflow": overflow,
         }));
     }
     for p in panes {
@@ -469,6 +486,8 @@ fn merge(
             "focused": focused,
             "seen_ms": Value::Null,
             "registered": false,
+            "background": p.background,
+            "background_overflow": p.background_overflow,
         }));
     }
     out
@@ -580,6 +599,8 @@ mod tests {
             agent_status: status.map(String::from),
             limit_reset: None,
             auto_continue: true,
+            background: Vec::new(),
+            background_overflow: false,
         }
     }
 
@@ -592,6 +613,8 @@ mod tests {
             status: status.into(),
             status_text: None,
             last_seen_ms: seen,
+            background: Vec::new(),
+            background_overflow: false,
         }
     }
 
@@ -704,6 +727,28 @@ mod tests {
         assert_eq!(out[0]["focused"], true);
         assert_eq!(out[3]["registered"], false);
         assert_eq!(out[3]["pane"], "orch:p2");
+    }
+
+    #[test]
+    fn background_work_goes_to_the_agent_and_its_workspace() {
+        let session = session_p1();
+        let mut p1 = pane("p1", Some("claude"), Some("idle"));
+        p1.background = vec![orch_proto::api::BackgroundTask {
+            id: "a1".into(),
+            kind: "subagent".into(),
+            label: "Explore".into(),
+            since_ms: 5,
+        }];
+        let panes = vec![p1, pane("p2", Some("codex"), Some("idle"))];
+        let agents = vec![agent("a", Some("orch:p1"), "idle", 1000)];
+        let out = merge(&agents, &panes, &session, None, 2000);
+        assert_eq!(out[0]["status"], "idle", "the status keeps its meaning");
+        assert_eq!(out[0]["background"][0]["label"], "Explore");
+        assert_eq!(out[0]["background"][0]["since_ms"], 5);
+        assert_eq!(out[1]["background"], json!([]));
+        let ws = workspaces(&session, &panes);
+        assert_eq!(ws[0]["background"], 1);
+        assert_eq!(ws[0]["tabs"][0]["background"], 1);
     }
 
     /// The contract with Kabuk: a composed line has every key of the v1 fixture

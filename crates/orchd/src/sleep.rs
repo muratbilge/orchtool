@@ -749,6 +749,15 @@ impl Daemon {
             }) {
                 busy.push("reports working (its hooks): its turn would be interrupted".into());
             }
+            // Work the agent left running behind its prompt: an "idle" agent may still have
+            // subagents or background commands that the sleep would end.
+            let (background, overflow) = p.background_state();
+            if !background.is_empty() || overflow {
+                busy.push(format!(
+                    "has {}: they end and are not resumed",
+                    crate::background::describe(&background, overflow, crate::background::now_ms())
+                ));
+            }
             if let Some(q) = questions
                 .iter()
                 .find(|q| sp.bus_name.as_ref() == Some(&q.from))
@@ -826,6 +835,24 @@ impl Daemon {
         Ok((plan, panes, ids))
     }
 
+    /// The panes among `ids` that have background work now, described.
+    pub(crate) fn background_in(&self, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter_map(|id| self.find(id).ok())
+            .filter_map(|p| {
+                let (tasks, overflow) = p.background_state();
+                (!tasks.is_empty() || overflow).then(|| {
+                    let now = crate::background::now_ms();
+                    format!(
+                        "{} has {}",
+                        p.id,
+                        crate::background::describe(&tasks, overflow, now)
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// `orch ws sleep`.
     pub async fn sleep_workspace(
         self: &Arc<Self>,
@@ -875,6 +902,24 @@ impl Daemon {
                     "{} is busy, nothing was done (--force puts it to sleep anyway):\n  {}",
                     plan.label,
                     plan.blockers.join("\n  ")
+                ),
+            ));
+        }
+        // Re-reads the panes' background work right before the commit: work reported since the
+        // inspection refuses an unforced sleep (a SubagentStop revealing a shell is one report,
+        // applied in one step). Not caught, as before this feature: an agent that turns
+        // "working" after the inspection, and work that starts between this check and the kill.
+        let late = self.background_in(&ids);
+        if !late.is_empty() && !force {
+            return Err(err(
+                "ws_busy",
+                format!(
+                    "{} is busy, nothing was done (--force puts it to sleep anyway):\n  {}",
+                    plan.label,
+                    late.iter()
+                        .map(|l| format!("{l} (started while it was checked)"))
+                        .collect::<Vec<_>>()
+                        .join("\n  ")
                 ),
             ));
         }

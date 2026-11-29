@@ -16,6 +16,11 @@ pub enum Request {
         session_id: String,
         reporter_pid: u32,
     },
+    /// Background work (subagents, background shells, …) an agent's hook reports for its pane.
+    /// Accepted only from a descendant of the pane process (Codex: a dedicated `--no-daemon`
+    /// client as for `pane.session`). Replies `{"tasks": <count now>}`.
+    #[serde(rename = "pane.background")]
+    PaneBackground(PaneBackground),
     #[serde(rename = "task.add")]
     TaskAdd {
         target: String,
@@ -375,6 +380,60 @@ pub struct QuestionRow {
     pub answered_ts_ms: Option<i64>,
 }
 
+/// One piece of background work an agent reported as running (`pane.background`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTask {
+    /// The agent's own id for it (Claude: the subagent's `agent_id` or the shell's task id).
+    pub id: String,
+    /// "subagent", "shell", "monitor", "workflow", "teammate", … ("other" when unknown).
+    #[serde(default)]
+    pub kind: String,
+    /// What it is, one short line: the subagent type, the command or the description.
+    #[serde(default)]
+    pub label: String,
+    /// When orchd first heard of it (unix ms). Set by orchd; a reporter's value is ignored.
+    #[serde(default)]
+    pub since_ms: i64,
+}
+
+/// `pane.background`: `pane` as `orch:pN` or `pN`; `agent` is the reporting hook's kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaneBackground {
+    pub pane: String,
+    /// Kept for compatibility; orchd uses the connecting process (its socket peer) instead.
+    pub reporter_pid: u32,
+    #[serde(default)]
+    pub agent: String,
+    /// The hook payload's `session_id`: entries belong to it ("" = no session).
+    #[serde(default)]
+    pub session: String,
+    /// When the hook started (unix ms, its own clock): newer information wins. Missing = when
+    /// orchd received it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
+    #[serde(flatten)]
+    pub op: BackgroundOp,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum BackgroundOp {
+    /// Replace the session's set (a snapshot such as Claude's `background_tasks`); `ended`:
+    /// this subagent ended (SubagentStop), applied in the same step.
+    Set {
+        tasks: Vec<BackgroundTask>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended: Option<String>,
+    },
+    Start {
+        task: BackgroundTask,
+    },
+    End {
+        id: String,
+    },
+    Clear {},
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRow {
     pub name: String,
@@ -385,6 +444,12 @@ pub struct AgentRow {
     pub status: String,
     pub status_text: Option<String>,
     pub last_seen_ms: i64,
+    /// Background work its pane reported (`pane.background`), filled by `agent.list`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<BackgroundTask>,
+    /// More than `background` lists (see `PaneInfo::background_overflow`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_overflow: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -583,6 +648,14 @@ pub struct PaneInfo {
     /// orchd types "continue" into this pane after a limit reset (default on).
     #[serde(default = "yes")]
     pub auto_continue: bool,
+    /// Background work the agent reported as still running (subagents, background shells, …),
+    /// oldest first. Its own fact next to `agent_status`: an "idle" agent can have some.
+    #[serde(default)]
+    pub background: Vec<BackgroundTask>,
+    /// More background work runs than `background` lists (orchd's bound was reached); blocks
+    /// a sleep like a listed task.
+    #[serde(default)]
+    pub background_overflow: bool,
 }
 
 fn yes() -> bool {
@@ -654,4 +727,67 @@ pub struct TaskRow {
     pub after: Option<i64>,
     pub error: Option<String>,
     pub saw_working: bool,
+}
+
+#[cfg(test)]
+mod background_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pane_background_is_flat_on_the_wire() {
+        let req = Request::PaneBackground(PaneBackground {
+            pane: "orch:p3".into(),
+            reporter_pid: 42,
+            agent: "claude".into(),
+            session: "s1".into(),
+            at_ms: Some(7),
+            op: BackgroundOp::End { id: "a1".into() },
+        });
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            v,
+            json!({"method":"pane.background","params":{"pane":"orch:p3","reporter_pid":42,
+                "agent":"claude","session":"s1","at_ms":7,"op":"end","id":"a1"}})
+        );
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap(), req);
+        let set: Request = serde_json::from_value(json!({"method":"pane.background","params":{
+            "pane":"p3","reporter_pid":1,"op":"set","tasks":[{"id":"x"}]}}))
+        .unwrap();
+        let Request::PaneBackground(b) = set else {
+            panic!()
+        };
+        assert_eq!(b.agent, "");
+        assert_eq!(b.session, "");
+        assert_eq!(b.at_ms, None);
+        assert_eq!(
+            b.op,
+            BackgroundOp::Set {
+                tasks: vec![BackgroundTask {
+                    id: "x".into(),
+                    ..Default::default()
+                }],
+                ended: None,
+            }
+        );
+    }
+
+    /// Rows from an orchd without background work still parse (and the other way round:
+    /// the new fields are plain additions an old client ignores).
+    #[test]
+    fn rows_without_background_still_parse() {
+        let pane: PaneInfo = serde_json::from_value(json!({"id":"p1","name":null,"argv":[],
+            "cwd":"/","pid":null,"state":"running","exit_code":null,"rows":1,"cols":1,
+            "clients":0,"title":"","created_unix":0}))
+        .unwrap();
+        assert!(pane.background.is_empty() && !pane.background_overflow);
+        let agent: AgentRow = serde_json::from_value(json!({"name":"a","kind":"claude",
+            "pane":null,"cwd":null,"status":"idle","status_text":null,"last_seen_ms":0}))
+        .unwrap();
+        assert!(agent.background.is_empty());
+        assert!(serde_json::to_value(&agent)
+            .unwrap()
+            .get("background")
+            .is_none());
+    }
 }

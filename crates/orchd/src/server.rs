@@ -36,7 +36,7 @@ const ANSWERED_FOR: Duration = Duration::from_secs(30);
 ///   `task_gate` (tokio) → limits `state` → `Pane.term` → `Pane.kind` / `answered` /
 ///   `Pane.master` → leaves.
 /// `panes`, `session`, bus `db`, `autosave.state`, `Pane.clients` / `session_hint` /
-/// `killer` are leaves: nothing else is locked under them (copy out with `all_panes()` /
+/// `killer` / `background` are leaves: nothing else is locked under them (copy out with `all_panes()` /
 /// `session()`, then call on). Watch-channel reads (`exit_code()`) are fine anywhere.
 pub struct Daemon {
     pub task_gate: tokio::sync::Mutex<()>,
@@ -70,6 +70,47 @@ pub struct Daemon {
     /// Programs of a workspace that could not be ended (sleep, or a failed wake), by workspace
     /// id: it can't wake while one runs. In memory: a restart ends them anyway.
     pub(crate) strays: Mutex<HashMap<String, Vec<String>>>,
+}
+
+/// Who sent a report from a pane's tree (`codex_ancestor`).
+#[derive(Debug, PartialEq, Eq)]
+enum Reporter {
+    /// Under a Codex process: `dedicated` when that Codex runs with `--no-daemon`.
+    Codex { dedicated: bool },
+    /// Under no Codex.
+    Other,
+}
+
+/// None: `pid` is not the pane's program or under it.
+fn reporter(p: &Pane, pid: u32) -> Option<Reporter> {
+    let codex =
+        crate::conversation::codex_ancestor(std::path::Path::new("/proc"), p.pid?, &p.argv, pid)?;
+    Some(match codex {
+        Some(argv) => Reporter::Codex {
+            dedicated: argv.iter().any(|a| a == "--no-daemon"),
+        },
+        None => Reporter::Other,
+    })
+}
+
+/// Reports that must come from a pane's process tree name the connecting process (the socket
+/// peer), never a pid the message claims. Unknown peer → 0, which is in no tree. A connection
+/// through `orch proxy` (`--host`) has the proxy as its peer, outside every pane: refused.
+fn bind_reporter(req: Request, peer: u32) -> Request {
+    match req {
+        Request::ReportSession {
+            pane, session_id, ..
+        } => Request::ReportSession {
+            pane,
+            session_id,
+            reporter_pid: peer,
+        },
+        Request::PaneBackground(mut b) => {
+            b.reporter_pid = peer;
+            Request::PaneBackground(b)
+        }
+        other => other,
+    }
 }
 
 #[derive(Debug)]
@@ -236,6 +277,21 @@ impl Daemon {
         }
     }
 
+    /// The bus agents, each with its orch pane's background work.
+    pub(crate) fn agent_rows(&self) -> anyhow::Result<Vec<orch_proto::api::AgentRow>> {
+        let mut rows = self.bus.agents()?;
+        let panes = self.all_panes();
+        for a in &mut rows {
+            let Some(id) = a.pane.as_deref().and_then(|p| p.strip_prefix("orch:")) else {
+                continue;
+            };
+            if let Some(p) = panes.iter().find(|p| p.id == id) {
+                (a.background, a.background_overflow) = p.background_state();
+            }
+        }
+        Ok(rows)
+    }
+
     pub fn expire_questions(&self) -> anyhow::Result<usize> {
         let live = self
             .all_panes()
@@ -264,46 +320,39 @@ impl Daemon {
                 reporter_pid,
             } => {
                 let p = self.find(pane.strip_prefix("orch:").unwrap_or(&pane))?;
-                let argv = p
-                    .pid
-                    .and_then(|root| {
-                        crate::conversation::discover(
-                            std::path::Path::new("/proc"),
-                            root,
-                            &crate::conversation::host_home().unwrap_or_default(),
-                            "codex",
-                        )
-                    })
-                    .map(|process| process.argv)
-                    .or_else(|| {
-                        p.argv
-                            .first()
-                            .filter(|exe| {
-                                std::path::Path::new(exe)
-                                    .file_name()
-                                    .is_some_and(|n| n == "codex")
-                            })
-                            .map(|_| p.argv.clone())
-                    });
-                let dedicated = argv
-                    .as_ref()
-                    .is_some_and(|args| args.iter().any(|a| a == "--no-daemon"));
-                if !dedicated
-                    || p.exit_code().is_some()
+                if !matches!(
+                    reporter(&p, reporter_pid),
+                    Some(Reporter::Codex { dedicated: true })
+                ) || p.exit_code().is_some()
                     || !crate::conversation::uuid(&session_id)
-                    || !p.pid.is_some_and(|root| {
-                        crate::conversation::descendant(
-                            std::path::Path::new("/proc"),
-                            root,
-                            reporter_pid,
-                        )
-                    })
                 {
                     return Err(err("session_origin", "Codex session report is not from this pane's process tree; use codex --no-daemon"));
                 }
                 p.set_kind("codex");
                 p.remember_session("codex", &session_id);
                 Ok(json!({"recorded":true}))
+            }
+            Request::PaneBackground(b) => {
+                let p = self.find(b.pane.strip_prefix("orch:").unwrap_or(&b.pane))?;
+                // The reporter's own ancestors decide: under a Codex it is Codex's report and
+                // that Codex must be a dedicated client (a shared app-server's ORCH_PANE may be
+                // another pane's); otherwise it must not claim to be Codex.
+                let ok = match reporter(&p, b.reporter_pid) {
+                    Some(Reporter::Codex { dedicated }) => dedicated,
+                    Some(Reporter::Other) => b.agent != "codex",
+                    None => false,
+                };
+                if !ok || p.exit_code().is_some() {
+                    return Err(err(
+                        "background_origin",
+                        "background report is not from this pane's process tree (Codex: use codex --no-daemon)",
+                    ));
+                }
+                if p.background_apply(&b.session, b.op, b.at_ms) {
+                    let _ = self.ui_events.send(crate::ui::UiEvent::Panes);
+                    let _ = self.ui_events.send(crate::ui::UiEvent::Agents);
+                }
+                Ok(json!({ "pane": p.id, "tasks": p.background().len() }))
             }
             Request::TaskAdd {
                 target,
@@ -546,7 +595,7 @@ impl Daemon {
                 Ok(serde_json::to_value(row).unwrap())
             }
             Request::ListAgents {} => {
-                let rows = self.bus.agents().map_err(bus_err)?;
+                let rows = self.agent_rows().map_err(bus_err)?;
                 Ok(json!({ "agents": rows }))
             }
             Request::SendMessage(m) => {
@@ -687,15 +736,20 @@ pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
 async fn connection(stream: UnixStream, daemon: Arc<Daemon>) -> std::io::Result<()> {
     // Same user only (the socket is 0600 too; this also covers a widened directory).
     let uid = unsafe { libc::getuid() };
-    if stream.peer_cred().map(|c| c.uid()).ok() != Some(uid) {
+    let cred = stream.peer_cred().ok();
+    if cred.map(|c| c.uid()) != Some(uid) {
         return Ok(());
     }
+    let peer = cred
+        .and_then(|c| c.pid())
+        .and_then(|p| u32::try_from(p).ok())
+        .unwrap_or(0);
     let (r, w) = stream.into_split();
     let mut reader = FrameReader::new(Box::new(r));
     let mut writer = FrameWriter::new(Box::new(w));
     while let Some(frame) = reader.next().await? {
         let req: Request = match serde_json::from_value(frame.body) {
-            Ok(r) => r,
+            Ok(r) => bind_reporter(r, peer),
             Err(e) => {
                 reply(
                     &mut writer,
@@ -1193,5 +1247,295 @@ mod session_report_tests {
                 ["resume", ids[n], "--no-daemon", "--model", "kept"]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod background_report_tests {
+    use super::*;
+    use orch_proto::api::{BackgroundOp, BackgroundTask, PaneBackground};
+
+    #[tokio::test]
+    async fn background_reports_come_from_the_panes_own_process_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("orch-bg-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["claude", "codex"] {
+            let bin = dir.join(name);
+            // An agent idle at its prompt.
+            let script =
+                "#!/bin/sh\nprintf 'Done\\n⏵⏵ auto mode on (shift+tab to cycle)\\n'\nsleep 120\n";
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let d = Daemon::new(100, Arc::new(Bus::in_memory().unwrap()));
+        struct Guard(Arc<Daemon>, std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.kill_all();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _guard = Guard(Arc::clone(&d), dir.clone());
+        let pane = |argv: &[&str]| {
+            let mut v = vec![dir.join(argv[0]).to_string_lossy().into_owned()];
+            v.extend(argv[1..].iter().map(|s| s.to_string()));
+            d.new_pane(NewPane {
+                argv: v,
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: Some(vec![("HOME".into(), dir.to_string_lossy().into_owned())]),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let claude = pane(&["claude"]);
+        let other = pane(&["claude"]);
+        let shared_codex = pane(&["codex"]);
+        let codex = pane(&["codex", "--no-daemon"]);
+        let start = |p: &Pane, pid: u32, agent: &str| {
+            Request::PaneBackground(PaneBackground {
+                pane: format!("orch:{}", p.id),
+                reporter_pid: pid,
+                agent: agent.into(),
+                session: "s1".into(),
+                at_ms: None,
+                op: BackgroundOp::Start {
+                    task: BackgroundTask {
+                        id: "a1".into(),
+                        kind: "subagent".into(),
+                        label: "Explore".into(),
+                        since_ms: 0,
+                    },
+                },
+            })
+        };
+        // Another pane's process, or this test (not under any pane): refused, nothing kept.
+        for pid in [other.pid.unwrap(), std::process::id()] {
+            let e = d.handle(start(&claude, pid, "claude")).await.unwrap_err();
+            assert_eq!(e.code, "background_origin");
+        }
+        assert!(claude.background().is_empty());
+        for _ in 0..200 {
+            if claude.detect() == crate::detect::Detected::Idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(claude.detect(), crate::detect::Detected::Idle);
+        assert!(!d.snapshot_layout().panes[&claude.id].was_working);
+        let mut ui = d.ui_events.subscribe();
+        let v = d
+            .handle(start(&claude, claude.pid.unwrap(), "claude"))
+            .await
+            .unwrap();
+        assert_eq!(v["tasks"], 1);
+        assert_eq!(claude.info().background[0].label, "Explore");
+        // Stream subscribers get fresh panes and agent rows.
+        let mut got = Vec::new();
+        while let Ok(e) = ui.try_recv() {
+            got.push(format!("{e:?}"));
+        }
+        assert!(got.contains(&"Panes".to_string()) && got.contains(&"Agents".to_string()));
+        // The sleep's last check before the kill sees it.
+        let late = d.background_in(std::slice::from_ref(&claude.id));
+        assert_eq!(late.len(), 1);
+        assert!(late[0].contains("1 background task running (subagent Explore)"));
+        assert!(d.background_in(std::slice::from_ref(&other.id)).is_empty());
+        // Idle with background work: a restart treats it as working (it gets the note).
+        assert!(d.snapshot_layout().panes[&claude.id].was_working);
+        // Codex: only a dedicated client, whatever the report claims to be.
+        for agent in ["codex", "claude"] {
+            let e = d
+                .handle(start(&shared_codex, shared_codex.pid.unwrap(), agent))
+                .await
+                .unwrap_err();
+            assert_eq!(e.code, "background_origin", "{agent}");
+        }
+        assert!(d
+            .handle(start(&codex, other.pid.unwrap(), "codex"))
+            .await
+            .is_err());
+        d.handle(start(&codex, codex.pid.unwrap(), "codex"))
+            .await
+            .unwrap();
+        assert_eq!(codex.background().len(), 1);
+        // The pane's agents list carries it too.
+        d.bus
+            .register(&orch_proto::api::RegisterAgent {
+                kind: "claude".into(),
+                pane: Some(format!("orch:{}", claude.id)),
+                name: Some("x-claude".into()),
+                cwd: None,
+                instance: None,
+            })
+            .unwrap();
+        let rows = d.agent_rows().unwrap();
+        assert_eq!(rows[0].background.len(), 1);
+        // Gone with the program.
+        claude.kill();
+        let mut exit = claude.subscribe_exit();
+        let _ = tokio::time::timeout(Duration::from_secs(5), exit.wait_for(|e| e.is_some())).await;
+        assert!(claude.info().background.is_empty());
+        assert!(d
+            .handle(start(&claude, claude.pid.unwrap(), "claude"))
+            .await
+            .is_err());
+    }
+
+    /// The children of `pid` (from /proc).
+    fn children(pid: u32) -> Vec<u32> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|c| {
+                std::fs::read_to_string(format!("/proc/{c}/stat"))
+                    .ok()
+                    .and_then(|s| {
+                        let (_, rest) = s.rsplit_once(')')?;
+                        rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+                    })
+                    == Some(pid)
+            })
+            .collect()
+    }
+
+    fn argv0(pid: u32) -> String {
+        let c = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        String::from_utf8_lossy(c.split(|b| *b == 0).next().unwrap_or_default()).into_owned()
+    }
+
+    /// The reporter's own ancestors decide, not other processes in the pane: one pane runs a
+    /// shared Codex, a dedicated Codex and a plain process side by side.
+    #[tokio::test]
+    async fn the_reporters_own_ancestors_decide_codex_or_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("orch-bg-branch-{}", std::process::id()));
+        for side in ["shared", "dedicated"] {
+            std::fs::create_dir_all(dir.join(side)).unwrap();
+            // A real executable named codex (a copy of sh).
+            std::fs::copy("/bin/sh", dir.join(side).join("codex")).unwrap();
+            std::fs::set_permissions(
+                dir.join(side).join("codex"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        let d = Daemon::new(100, Arc::new(Bus::in_memory().unwrap()));
+        struct Guard(Arc<Daemon>, std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.kill_all();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _guard = Guard(Arc::clone(&d), dir.clone());
+        let script = format!(
+            "{s} -c 'sleep 120 & wait' & {d} -c 'sleep 120 & wait' --no-daemon & sleep 120 & wait",
+            s = dir.join("shared/codex").display(),
+            d = dir.join("dedicated/codex").display(),
+        );
+        let p = d
+            .new_pane(NewPane {
+                argv: vec!["sh".into(), "-c".into(), script],
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let root = p.pid.unwrap();
+        // (shared codex's child, dedicated codex's child, the plain sibling)
+        let mut found = None;
+        for _ in 0..200 {
+            let kids = children(root);
+            let under = |side: &str| {
+                kids.iter()
+                    .find(|k| argv0(**k).ends_with(&format!("{side}/codex")))
+                    .and_then(|k| children(*k).first().copied())
+            };
+            let plain = kids.iter().find(|k| argv0(**k) == "sleep").copied();
+            if let (Some(a), Some(b), Some(c)) = (under("shared"), under("dedicated"), plain) {
+                found = Some((a, b, c));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (in_shared, in_dedicated, plain) = found.expect("the processes started");
+        assert_eq!(reporter(&p, plain), Some(Reporter::Other));
+        assert_eq!(
+            reporter(&p, in_shared),
+            Some(Reporter::Codex { dedicated: false })
+        );
+        assert_eq!(
+            reporter(&p, in_dedicated),
+            Some(Reporter::Codex { dedicated: true })
+        );
+        assert_eq!(reporter(&p, std::process::id()), None);
+        let report = |pid: u32, agent: &str| {
+            Request::PaneBackground(PaneBackground {
+                pane: p.id.clone(),
+                reporter_pid: pid,
+                agent: agent.into(),
+                session: String::new(),
+                at_ms: None,
+                op: BackgroundOp::Clear {},
+            })
+        };
+        // A Claude hook beside an unrelated shared Codex: accepted.
+        d.handle(report(plain, "claude")).await.unwrap();
+        // That branch claiming Codex is not satisfied by the dedicated Codex elsewhere.
+        assert!(d.handle(report(plain, "codex")).await.is_err());
+        // Under the shared Codex: refused, whatever it claims; under the dedicated one: fine.
+        for agent in ["codex", "claude"] {
+            assert!(d.handle(report(in_shared, agent)).await.is_err());
+        }
+        d.handle(report(in_dedicated, "codex")).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod reporter_tests {
+    use super::*;
+    use orch_proto::api::{BackgroundOp, PaneBackground};
+
+    /// The claimed pid is replaced by the connection's peer; other requests are untouched.
+    #[test]
+    fn reports_carry_the_socket_peer_not_the_claimed_pid() {
+        let r = bind_reporter(
+            Request::PaneBackground(PaneBackground {
+                pane: "p1".into(),
+                reporter_pid: 4242,
+                agent: "claude".into(),
+                session: String::new(),
+                at_ms: None,
+                op: BackgroundOp::Clear {},
+            }),
+            77,
+        );
+        let Request::PaneBackground(b) = r else {
+            panic!()
+        };
+        assert_eq!(b.reporter_pid, 77);
+        let r = bind_reporter(
+            Request::ReportSession {
+                pane: "p1".into(),
+                session_id: "x".into(),
+                reporter_pid: 4242,
+            },
+            0,
+        );
+        assert!(matches!(
+            r,
+            Request::ReportSession {
+                reporter_pid: 0,
+                ..
+            }
+        ));
+        assert_eq!(bind_reporter(Request::Ping {}, 1), Request::Ping {});
+        // An unknown peer (0) is in no pane's tree.
+        assert!(!crate::conversation::descendant(
+            std::path::Path::new("/proc"),
+            std::process::id(),
+            0
+        ));
     }
 }

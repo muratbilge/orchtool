@@ -47,6 +47,8 @@ pub struct Pane {
     /// Agent kind: from argv, or learned when an agent registers from inside this pane.
     kind: Mutex<Option<String>>,
     session_hint: Mutex<Option<(String, String)>>,
+    /// Background work its agent reported (`pane.background`). A leaf lock.
+    background: Mutex<crate::background::Background>,
 }
 
 impl Pane {
@@ -141,6 +143,7 @@ impl Pane {
             next_client: AtomicU64::new(1),
             kind: Mutex::new(None),
             session_hint: Mutex::new(None),
+            background: Mutex::new(Default::default()),
         });
         *pane.kind.lock().unwrap() = detect::agent_kind(&pane.argv).map(str::to_string);
 
@@ -390,6 +393,43 @@ impl Pane {
         self.term.lock().unwrap().visible_text()
     }
 
+    /// Applies `session`'s `pane.background` report made at hook time `at`; true when what
+    /// clients see changed. Nothing for a pane whose program ended.
+    pub fn background_apply(
+        &self,
+        session: &str,
+        op: orch_proto::api::BackgroundOp,
+        at: Option<i64>,
+    ) -> bool {
+        let mut b = self.background.lock().unwrap();
+        if self.exit_code().is_some() {
+            b.reset();
+            return false;
+        }
+        let now = crate::background::now_ms();
+        b.apply(session, op, at.unwrap_or(now), now)
+    }
+
+    /// The background work running now and whether there is more than listed (overflow);
+    /// none once the program exited.
+    pub fn background_state(&self) -> (Vec<orch_proto::api::BackgroundTask>, bool) {
+        let mut b = self.background.lock().unwrap();
+        if self.exit_code().is_some() {
+            b.reset();
+        }
+        b.state(crate::background::now_ms())
+    }
+
+    pub fn background(&self) -> Vec<orch_proto::api::BackgroundTask> {
+        self.background_state().0
+    }
+
+    /// Any background work, listed or overflowing.
+    pub fn has_background(&self) -> bool {
+        let (tasks, overflow) = self.background_state();
+        !tasks.is_empty() || overflow
+    }
+
     pub fn info(&self) -> PaneInfo {
         let (rows, cols, title) = {
             let t = self.term.lock().unwrap();
@@ -397,6 +437,7 @@ impl Pane {
             (r, c, t.title().to_string())
         };
         let exit = self.exit_code();
+        let bg = self.background_state();
         PaneInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -417,6 +458,8 @@ impl Pane {
             agent: self.agent(&self.visible_text()),
             limit_reset: crate::limits::info(&self.id).and_then(|(r, _)| r),
             auto_continue: crate::limits::auto_continue(&self.id, None),
+            background: bg.0,
+            background_overflow: bg.1,
             agent_status: match self.detect() {
                 Detected::None => None,
                 d => Some(

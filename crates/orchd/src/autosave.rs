@@ -278,7 +278,7 @@ pub fn start(daemon: Arc<Daemon>) {
                 _ = tick.tick() => {}
                 ev = events.recv() => match ev {
                     // Status / title changes come often; the timer covers what they change.
-                    Ok(UiEvent::Panes) => continue,
+                    Ok(UiEvent::Panes | UiEvent::Agents) => continue,
                     Ok(UiEvent::Session) | Err(RecvError::Lagged(_)) => {
                         tokio::time::sleep(debounce).await;
                         loop {

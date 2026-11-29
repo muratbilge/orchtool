@@ -15,6 +15,8 @@ use std::time::Duration;
 pub enum UiEvent {
     Panes,
     Session,
+    /// The agent rows changed outside the bus (their panes' background work).
+    Agents,
 }
 
 fn basename(path: &str) -> String {
@@ -412,10 +414,12 @@ impl Daemon {
     }
 }
 
-/// Watch panes for status / title / exit changes and announce them (≤ 2×/s).
+/// Watch panes for status / title / exit / background changes and announce them (≤ 2×/s);
+/// a background entry that expires changes nothing else.
 pub fn start_detector(daemon: Arc<Daemon>) {
     tokio::spawn(async move {
-        let mut last: Vec<(String, Option<String>, String, bool)> = Vec::new();
+        type Seen = (String, Option<String>, String, bool, (usize, bool));
+        let mut last: Vec<Seen> = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
             tick.tick().await;
@@ -426,14 +430,23 @@ pub fn start_detector(daemon: Arc<Daemon>) {
                 }
                 d.pane_infos()
                     .into_iter()
-                    .map(|p| (p.id, p.agent_status, p.title, p.exit_code.is_some()))
+                    .map(|p| {
+                        let bg = (p.background.len(), p.background_overflow);
+                        (p.id, p.agent_status, p.title, p.exit_code.is_some(), bg)
+                    })
                     .collect::<Vec<_>>()
             })
             .await
             .unwrap_or_default();
             if now != last {
+                // Background work expired (or went with its pane): the agent rows show it too.
+                let bg = |v: &[Seen]| v.iter().map(|s| (s.0.clone(), s.4)).collect::<Vec<_>>();
+                let agents = bg(&now) != bg(&last);
                 last = now;
                 let _ = daemon.ui_events.send(UiEvent::Panes);
+                if agents {
+                    let _ = daemon.ui_events.send(UiEvent::Agents);
+                }
             }
         }
     });
@@ -459,7 +472,7 @@ pub async fn subscribe(
         tasks: daemon.bus.tasks(false).unwrap_or_default(),
         session: daemon.session(),
         panes: daemon.pane_infos(),
-        agents: daemon.bus.agents().unwrap_or_default(),
+        agents: daemon.agent_rows().unwrap_or_default(),
         questions: daemon.bus.questions(false).unwrap_or_default(),
         messages,
     };
@@ -481,6 +494,7 @@ pub async fn subscribe(
             ev = ui_rx.recv() => match ev {
                 Ok(UiEvent::Panes) => writer.send_body(&id, send(Event::Panes { panes: daemon.pane_infos() })).await?,
                 Ok(UiEvent::Session) => writer.send_body(&id, send(Event::Session { session: daemon.session() })).await?,
+                Ok(UiEvent::Agents) => writer.send_body(&id, send(Event::Agents { agents: daemon.agent_rows().unwrap_or_default() })).await?,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     writer.send_body(&id, send(Event::Panes { panes: daemon.pane_infos() })).await?;
                     writer.send_body(&id, send(Event::Session { session: daemon.session() })).await?;
@@ -495,7 +509,7 @@ pub async fn subscribe(
                         writer.send_body(&id, send(Event::Tasks { tasks: daemon.bus.tasks(false).unwrap_or_default() })).await?;
                     }
                     Ok(BusEvent::Agent(_)) => {
-                        let agents = daemon.bus.agents().unwrap_or_default();
+                        let agents = daemon.agent_rows().unwrap_or_default();
                         writer.send_body(&id, send(Event::Agents { agents })).await?
                     }
                     Ok(BusEvent::Question(_)) => {
@@ -510,7 +524,7 @@ pub async fn subscribe(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         writer.send_body(&id, send(Event::Tasks { tasks: daemon.bus.tasks(false).unwrap_or_default() })).await?;
-                        let agents = daemon.bus.agents().unwrap_or_default();
+                        let agents = daemon.agent_rows().unwrap_or_default();
                         writer.send_body(&id, send(Event::Agents { agents })).await?;
                         let questions = daemon.bus.questions(false).unwrap_or_default();
                         writer.send_body(&id, send(Event::Questions { questions })).await?;
