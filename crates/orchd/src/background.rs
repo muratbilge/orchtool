@@ -49,9 +49,10 @@ pub struct Background {
     /// (session, id, when it ended).
     tombstones: VecDeque<(String, String, i64)>,
     /// Per session: the newest snapshot or clear applied.
-    last_set: HashMap<String, i64>,
+    /// Per session: (the newest snapshot or clear applied, the newest clear).
+    last_set: HashMap<String, (i64, i64)>,
     /// More work than listed, as of this hook time.
-    overflow: Option<i64>,
+    overflow: Option<(i64, String)>,
 }
 
 /// A usable id: trimmed, nonempty, printable, at most [`MAX_ID`] bytes.
@@ -112,33 +113,59 @@ impl Background {
     pub fn apply(&mut self, session: &str, op: BackgroundOp, at: i64, now: i64) -> bool {
         let before = self.state(now);
         let session = clean_id(session).unwrap_or_default();
+        let empty = match &op {
+            BackgroundOp::Clear {} => true,
+            BackgroundOp::Set { tasks, .. } => tasks.is_empty(),
+            _ => false,
+        };
+        let snapshot = matches!(op, BackgroundOp::Set { .. } | BackgroundOp::Clear {});
         if !self.admit(&session) {
-            self.overflowed(at);
+            // No room for this session: an empty report says nothing runs, so it marks nothing.
+            if !empty {
+                self.overflowed(at, &session);
+            }
         } else {
-            let snapshot = matches!(op, BackgroundOp::Set { .. } | BackgroundOp::Clear {});
+            let last = self.last_set.get(&session).copied();
             match op {
-                BackgroundOp::Start { task } => self.start(&session, task, at),
+                BackgroundOp::Start { task } => {
+                    // Older than the session's last clear (e.g. its SessionEnd): over already.
+                    if last.is_none_or(|(_, clear)| at >= clear) {
+                        self.start(&session, task, at)
+                    }
+                }
                 BackgroundOp::End { id } => self.end(&session, &id, at),
                 BackgroundOp::Set { tasks, ended } => {
                     if let Some(id) = ended {
                         self.end(&session, &id, at);
                     }
-                    if self.last_set.get(&session).is_none_or(|&t| t <= at) {
-                        self.last_set.insert(session.clone(), at);
-                        self.set(&session, tasks, at);
+                    if last.is_none_or(|(t, _)| t <= at) {
+                        let clear = last.map_or(i64::MIN, |l| l.1);
+                        self.last_set.insert(session.clone(), (at, clear));
+                        // Same time as the newest applied: merged, nothing removed.
+                        let union = last.is_some_and(|(t, _)| t == at);
+                        self.set(&session, tasks, at, union);
                     }
                 }
                 BackgroundOp::Clear {} => {
-                    let last = self.last_set.entry(session.clone()).or_insert(at);
-                    *last = (*last).max(at);
-                    self.tasks.retain(|e| e.session != session || e.at > at);
-                    self.tombstones.retain(|(s, _, t)| *s != session || *t > at);
+                    let (t, c) = last.unwrap_or((at, at));
+                    self.last_set
+                        .insert(session.clone(), (t.max(at), c.max(at)));
+                    self.tasks.retain(|e| e.session != session || e.at >= at);
+                    self.tombstones
+                        .retain(|(s, _, t)| *s != session || *t >= at);
                 }
             }
-            // Only a newer snapshot that leaves nothing listed says nothing more runs.
-            if snapshot && self.tasks.is_empty() && self.overflow.is_some_and(|o| at > o) {
-                self.overflow = None;
-            }
+        }
+        // Only a newer snapshot of the session that overflowed, leaving nothing listed, says
+        // its unlisted work is over.
+        if snapshot
+            && self.tasks.is_empty()
+            && self
+                .overflow
+                .as_ref()
+                .is_some_and(|(o, s)| *s == session && at > *o)
+        {
+            self.overflow = None;
         }
         self.state(now) != before
     }
@@ -160,7 +187,7 @@ impl Background {
                 .last_set
                 .iter()
                 .filter(|(s, _)| !self.tasks.iter().any(|e| e.session == **s))
-                .min_by_key(|(_, t)| **t)
+                .min_by_key(|(_, t)| t.0)
                 .map(|(s, _)| s.clone());
             match idle {
                 Some(s) => self.last_set.remove(&s),
@@ -170,8 +197,11 @@ impl Background {
         true
     }
 
-    fn overflowed(&mut self, at: i64) {
-        self.overflow = Some(self.overflow.map_or(at, |o| o.max(at)));
+    /// Marks the pane, as of the newest such report and its session.
+    fn overflowed(&mut self, at: i64, session: &str) {
+        if self.overflow.as_ref().is_none_or(|(o, _)| at >= *o) {
+            self.overflow = Some((at, session.into()));
+        }
     }
 
     fn start(&mut self, session: &str, task: BackgroundTask, at: i64) {
@@ -181,7 +211,7 @@ impl Background {
             .iter()
             .position(|(s, i, _)| s == session && *i == t.id);
         match tomb {
-            Some(i) if self.tombstones[i].2 >= at => return, // ended after this start
+            Some(i) if self.tombstones[i].2 > at => return, // ended after this start
             Some(i) => {
                 self.tombstones.remove(i);
             }
@@ -192,9 +222,13 @@ impl Background {
 
     fn end(&mut self, session: &str, id: &str, at: i64) {
         let Some(id) = clean_id(id) else { return };
-        // Ends what started before it (a newer start of the same id is a new run).
-        self.tasks
-            .retain(|e| !(e.session == session && e.task.id == id && e.task.since_ms <= at));
+        // Ends what started before it; a run that started at or after it is a newer run, kept,
+        // and then the id is not tombstoned either.
+        let same = |e: &Entry| e.session == session && e.task.id == id;
+        if self.tasks.iter().any(|e| same(e) && e.task.since_ms >= at) {
+            return;
+        }
+        self.tasks.retain(|e| !same(e));
         match self
             .tombstones
             .iter_mut()
@@ -223,7 +257,7 @@ impl Background {
                 e.task.label = t.label;
                 e.at = e.at.max(at);
             }
-            None if full => self.overflowed(at),
+            None if full => self.overflowed(at, session),
             None => {
                 self.tasks.push(Entry {
                     session: session.into(),
@@ -236,8 +270,8 @@ impl Background {
     }
 
     /// A snapshot: what it lists runs (an ended id excepted); what it does not list ended,
-    /// unless its own report is newer than the snapshot.
-    fn set(&mut self, session: &str, tasks: Vec<BackgroundTask>, at: i64) {
+    /// unless its own report is as new as the snapshot or newer, or `union` (a tie).
+    fn set(&mut self, session: &str, tasks: Vec<BackgroundTask>, at: i64, union: bool) {
         let listed: Vec<BackgroundTask> = tasks
             .into_iter()
             .filter_map(|t| clean(t, at))
@@ -249,7 +283,7 @@ impl Background {
             })
             .collect();
         self.tasks.retain(|e| {
-            e.session != session || e.at > at || listed.iter().any(|t| t.id == e.task.id)
+            union || e.session != session || e.at >= at || listed.iter().any(|t| t.id == e.task.id)
         });
         for t in listed {
             self.add(session, t, at);
@@ -258,8 +292,12 @@ impl Background {
 
     fn expire(&mut self, now: i64) {
         self.tasks.retain(|e| now - e.at < MAX_AGE_MS);
-        self.last_set.retain(|_, t| now - *t < MAX_AGE_MS);
-        if self.overflow.is_some_and(|o| now - o >= MAX_AGE_MS) {
+        self.last_set.retain(|_, t| now - t.0 < MAX_AGE_MS);
+        if self
+            .overflow
+            .as_ref()
+            .is_some_and(|(o, _)| now - o >= MAX_AGE_MS)
+        {
             self.overflow = None;
         }
     }
@@ -517,6 +555,87 @@ mod tests {
         b.apply(S, start("more", "shell"), 600, T);
         assert!(b.state(600 + MAX_AGE_MS - 1).1);
         assert!(!b.state(600 + MAX_AGE_MS).1);
+    }
+
+    /// Fix 1: Only the session that overflowed clears the marker: A fills the pane, B's child does
+    /// not fit, A's empty Stop leaves nothing listed but B's child may run.
+    #[test]
+    fn overflow_belongs_to_the_session_that_caused_it() {
+        let many: Vec<String> = (0..MAX_TASKS).map(|i| format!("c{i}")).collect();
+        let many: Vec<(&str, &str)> = many.iter().map(|i| (i.as_str(), "subagent")).collect();
+        let mut b = Background::default();
+        b.apply("A", set(&many, None), 100, T);
+        b.apply("B", start("b1", "subagent"), 200, T);
+        assert!(b.state(T).1);
+        b.apply("A", set(&[], None), 300, T);
+        b.apply("A", BackgroundOp::Clear {}, 400, T);
+        assert!(b.state(T).0.is_empty());
+        assert!(b.state(T).1, "A's emptiness says nothing about B");
+        b.apply("B", set(&[], None), 500, T);
+        assert!(!b.state(T).1);
+    }
+
+    /// Fix 2: Ties keep: an empty snapshot stamped in the same millisecond as the one listing a
+    /// shell does not drop it, in either order; a set drops only what is strictly older.
+    #[test]
+    fn ties_keep_never_drop() {
+        for first_empty in [false, true] {
+            let mut b = Background::default();
+            let (shell, empty) = (set(&[("sh", "shell")], None), set(&[], None));
+            let (x, y) = if first_empty {
+                (empty, shell)
+            } else {
+                (shell, empty)
+            };
+            b.apply(S, x, 100, T);
+            b.apply(S, y, 100, T);
+            assert_eq!(ids(&mut b), ["sh"], "first_empty {first_empty}");
+        }
+        let mut b = Background::default();
+        b.apply(S, start("sub", "subagent"), 100, T);
+        b.apply(S, set(&[], None), 100, T);
+        b.apply(S, BackgroundOp::Clear {}, 100, T);
+        assert_eq!(ids(&mut b), ["sub"], "a start at the same time is kept");
+    }
+
+    /// Fix 3: A delayed end older than a restart of the same id leaves the new run, and does not
+    /// tombstone it: the next snapshot confirming it keeps it.
+    #[test]
+    fn an_older_end_does_not_tombstone_a_newer_run() {
+        let mut b = Background::default();
+        b.apply(S, start("c", "subagent"), 300, T);
+        b.apply(S, end("c"), 200, T);
+        b.apply(S, set(&[("other", "shell")], Some("c")), 250, T);
+        assert_eq!(ids(&mut b), ["other", "c"]);
+        b.apply(S, set(&[("c", "subagent")], None), 400, T);
+        assert_eq!(ids(&mut b), ["c"]);
+    }
+
+    /// Fix 4: A delayed start from before the session's end (SessionEnd = clear) is no phantom.
+    #[test]
+    fn a_start_older_than_the_last_clear_is_ignored() {
+        let mut b = Background::default();
+        b.apply(S, end("c"), 200, T);
+        b.apply(S, BackgroundOp::Clear {}, 300, T);
+        b.apply(S, start("c", "subagent"), 100, T);
+        b.apply(S, start("d", "subagent"), 250, T);
+        assert!(ids(&mut b).is_empty());
+        b.apply(S, start("e", "subagent"), 300, T);
+        assert_eq!(ids(&mut b), ["e"], "not older: kept");
+    }
+
+    /// Fix 5: A session without room that reports nothing running does not mark the pane.
+    #[test]
+    fn an_empty_report_never_overflows() {
+        let mut b = Background::default();
+        for i in 0..MAX_SESSIONS {
+            b.apply(&format!("s{i}"), start("t", "shell"), 100, T);
+        }
+        b.apply("late", BackgroundOp::Clear {}, 200, T);
+        b.apply("late", set(&[], Some("x")), 200, T);
+        assert!(!b.state(T).1);
+        b.apply("late", set(&[("y", "shell")], None), 200, T);
+        assert!(b.state(T).1, "one that runs something does");
     }
 
     /// 40 sessions: nothing grows past its bound; the ones that do not fit only mark.

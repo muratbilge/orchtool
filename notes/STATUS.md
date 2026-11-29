@@ -24,6 +24,14 @@ Codex's re-check of 1236ca3 found the new Highs in the mechanisms that round add
 - **Overflow:** one pane-level marker with its time (32 entries, 16 sessions — a 17th session's report stores
   nothing); cleared only by a newer `set`/`clear` leaving nothing listed (an `end` never clears it: it says
   nothing about unlisted work), the pane's end or 24 h.
+- Final check (Codex, 8d2a0f4) fixed as conditions: overflow belongs to the session that caused it; ties keep,
+  never drop (a same-time snapshot is merged); an older end neither removes nor tombstones a newer run; a start
+  older than its session's last clear is ignored; an empty report never sets the overflow marker. The sleep's
+  last-check comment no longer claims a guarantee.
+- **Known limits:** reports are ordered by the hook process's start time in ms; two hooks whose processes start
+  in the opposite order of their payloads can still mis-order a snapshot (a blocker can then be missed until the
+  next snapshot, or stay until the next snapshot / 24 h; `--force` overrides). An agent turning "working" after
+  the sleep's inspection, or work starting between its last check and the kill, is not caught (as before).
 - Tests: `background::tests::{a_subagent_stop_ends_it_and_reveals_the_shell_in_one_step,
   ended_ids_are_not_brought_back_by_a_snapshot, newer_information_wins, overflow_is_cleared_only_by_newer_emptiness,
   many_sessions_stay_bounded}` (deterministic, explicit times), `server::background_report_tests::

@@ -905,13 +905,10 @@ impl Daemon {
                 ),
             ));
         }
-        // The last check before the commit and the kill: background work reported since the
-        // inspection refuses an unforced sleep. Reports are always accepted, so this is the
-        // only check needed: new background work can only start during a turn of the main
-        // agent (working: a blocker already) or of a listed subagent (a blocker already); the
-        // only way one appears from nothing is a SubagentStop revealing a shell, which is one
-        // report (applied in one step). A report racing the kill itself comes from a process
-        // that is being ended anyway.
+        // Re-reads the panes' background work right before the commit: work reported since the
+        // inspection refuses an unforced sleep (a SubagentStop revealing a shell is one report,
+        // applied in one step). Not caught, as before this feature: an agent that turns
+        // "working" after the inspection, and work that starts between this check and the kill.
         let late = self.background_in(&ids);
         if !late.is_empty() && !force {
             return Err(err(

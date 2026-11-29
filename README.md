@@ -142,7 +142,10 @@ Rust stable via rustup with rustfmt and clippy (`rust-toolchain.toml`). The scri
   hook events only `Stop` reports (it carries the snapshot). Known limits: a background shell that finishes
   after the session's last `Stop` stays listed until the next turn's `Stop` (Claude's completion notification
   normally starts one) or 24 h; a subagent kept running by another stop hook after its `SubagentStop` is not
-  seen; a session that crashed (no `SessionEnd`) keeps its entries until the pane ends or 24 h.
+  seen; a session that crashed (no `SessionEnd`) keeps its entries until the pane ends or 24 h; reports are
+  ordered by the hook process's start time in ms, so two hooks whose processes start in the opposite order of
+  their payloads can still mis-order a snapshot (a blocker can then be missed until the next snapshot, or stay
+  until the next snapshot / 24 h; `--force` overrides).
 - **Codex 0.166.0 (exact resume):** use `codex --no-daemon` in orch panes. The shared
   app-server runs hooks with its own environment, not the individual TUI's `ORCH_PANE`.
   orch refuses a session report unless the reporting process is in that pane's process tree.
