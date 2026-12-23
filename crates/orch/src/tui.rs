@@ -6,6 +6,7 @@
 //!
 //! Keys: prefix (Ctrl-b, or $ORCH_PREFIX) then a command key; `prefix ?` shows them all.
 
+use crate::watch::STALE_MS;
 use crate::{client_env, Connector};
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
@@ -2190,6 +2191,13 @@ impl App {
 
     /// Sidebar rows (row 0 at the top), each with what tapping it does.
     fn sidebar_lines(&self, width: u16) -> Vec<(Line<'static>, Option<Hit>)> {
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |d| d.as_millis() as i64);
+        self.sidebar_lines_at(width, now)
+    }
+
+    fn sidebar_lines_at(&self, width: u16, now_ms: i64) -> Vec<(Line<'static>, Option<Hit>)> {
         let mut lines: Vec<(Line<'static>, Option<Hit>)> = vec![(
             Line::from(Span::styled(
                 " WORKSPACES",
@@ -2270,6 +2278,9 @@ impl App {
         for a in &self.agents {
             if shown.contains(&a.name) || a.pane.as_deref().is_some_and(|p| p.starts_with("orch:"))
             {
+                continue;
+            }
+            if now_ms - a.last_seen_ms > STALE_MS {
                 continue;
             }
             let (mark, color) = status_mark(Some(a.status.as_str()));
@@ -3272,6 +3283,37 @@ mod tests {
             std::env::temp_dir().join(format!("orch-tui-{name}-{}-{nanos}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn sidebar_drops_stale_bus_agents_without_a_pane() {
+        let mut app = test_app();
+        let now = 10 * STALE_MS;
+        app.agents = [
+            ("recent", now - 60_000),
+            ("stale", now - STALE_MS - 1),
+            ("edge", now - STALE_MS),
+        ]
+        .map(|(name, seen)| AgentRow {
+            name: name.into(),
+            kind: "claude".into(),
+            pane: None,
+            cwd: None,
+            status: "idle".into(),
+            status_text: None,
+            last_seen_ms: seen,
+            background: Vec::new(),
+            background_overflow: false,
+        })
+        .into();
+        let rows: Vec<String> = app
+            .sidebar_lines_at(SIDEBAR_W, now)
+            .iter()
+            .map(|(l, _)| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        for (name, listed) in [("recent", true), ("stale", false), ("edge", true)] {
+            assert_eq!(rows.iter().any(|r| r.contains(name)), listed, "{name}");
+        }
     }
 
     fn press_prefix_b(app: &mut App) {
