@@ -10,7 +10,7 @@ of aa687c3: a blocked herdr agent silent for 8 days would have left Kabuk with i
 The deletion attempt (`claude/agent-prune`, commit 70005aa) was rejected by Codex's review (three High findings):
 deleting read marks can hand an old answered question out again, and after a restart rows still name old pane ids,
 so a returning agent's row could be removed. A hidden agent keeps its name, read marks and mail, can still be sent
-messages, and is listed again once it is seen. Not installed; takes effect at the next orchd restart.
+messages, and is listed again once it is seen. Installed 2026-12-23 (binary only); takes effect at the next orchd restart.
 
 ## 2026-12-23 — TUI: the sidebar is a saved option — Claude (Sonnet)
 
