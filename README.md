@@ -83,7 +83,8 @@ Built in Rust (stable) by Claude Code and Codex with Murat Bilge steering, for o
   autosave, the sleeper is retired without a checkpoint (a crash right then could start a program that already
   ran from an older autosave). Starts on demand from `orch`, or as a user service (`contrib/orchd.service`).
 - **`orch`**, the CLI and the TUI (`ratatui`; mouse and touch: tap a pane or a tab, `+` for a new tab, `☰` for
-  the workspace list). Panes: `new`, `ls`, `attach`, `send`, `read` (`--unwrapped` joins soft-wrapped
+  the workspace list; the left sidebar is an option, off by default: prefix `b` switches it, saved in
+  `~/.config/orchtool/tui.json`, shown from 60 columns). Panes: `new`, `ls`, `attach`, `send`, `read` (`--unwrapped` joins soft-wrapped
   rows), `kill`, `focus`, `auto-continue`; layout: `ws` and `tab`
   (focus, new, rename, close, sleep, wake, by id); bus: `agents`, `tail`, `msg`, `inbox`, `questions`, `question close`, `answer`,
   `ask`, `status`, `hook`; `watch --json` streams everything for clients; `--host H` talks to an orchd on another

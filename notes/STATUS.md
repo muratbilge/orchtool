@@ -1,5 +1,13 @@
 # Status
 
+## 2026-12-23 — TUI: the sidebar is a saved option — Claude (Sonnet)
+
+The left sidebar's flag came from the width at start (≥ 100 columns) and it was drawn from 60: a TUI that
+started wide on the phone brought the sidebar up by itself when zoomed out past 60 columns. Now it is an option,
+**off by default**: only prefix `b` switches it, and it is saved in `$XDG_CONFIG_HOME/orchtool/tui.json` (else
+`~/.config/orchtool/tui.json`). The width never switches it on; below 60 columns it stays hidden.
+Not installed yet.
+
 ## 2026-11-29 — Background work: three rules instead of seal / grace / per-session overflow — Claude (Opus)
 
 Codex's re-check of 1236ca3 found the new Highs in the mechanisms that round added, so they are gone:
