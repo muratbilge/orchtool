@@ -25,6 +25,7 @@ use ratatui::Terminal;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
@@ -145,6 +146,45 @@ enum Mode {
     Prompt(Prompt, String),
 }
 
+/// What the TUI remembers between starts (`tui.json`).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// The left sidebar is an option: only the user switches it, never the terminal width.
+    sidebar: bool,
+}
+
+impl Settings {
+    /// A missing, unreadable or invalid file means the defaults.
+    fn load(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Temp file and rename, so a reader never sees half a file.
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let result = std::fs::write(&tmp, serde_json::to_vec(self)?)
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
+fn settings_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("orchtool/tui.json"))
+}
+
 struct App {
     connector: Connector,
     tx: mpsc::UnboundedSender<Msg>,
@@ -162,6 +202,8 @@ struct App {
     help_scroll: u16,
     prefix_pending: bool,
     sidebar: bool,
+    /// Where the settings are kept; None = neither loaded nor saved.
+    settings_path: Option<PathBuf>,
     status: Option<(String, Instant)>,
     size: (u16, u16),
     prefix: u8,
@@ -280,7 +322,7 @@ pub async fn run(connector: Connector) -> Result<()> {
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut term = Terminal::new(backend)?;
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 40));
-    let mut app = App::new(connector, tx.clone(), (cols, rows));
+    let mut app = App::new(connector, tx.clone(), (cols, rows), settings_path());
     let mut winch = signal(SignalKind::window_change())?;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut dirty = true;
@@ -480,7 +522,16 @@ impl Widget for ScreenWidget<'_> {
 }
 
 impl App {
-    fn new(connector: Connector, tx: mpsc::UnboundedSender<Msg>, (cols, rows): (u16, u16)) -> Self {
+    fn new(
+        connector: Connector,
+        tx: mpsc::UnboundedSender<Msg>,
+        (cols, rows): (u16, u16),
+        settings_path: Option<PathBuf>,
+    ) -> Self {
+        let settings = settings_path
+            .as_deref()
+            .map(Settings::load)
+            .unwrap_or_default();
         Self {
             connector,
             tx,
@@ -496,7 +547,8 @@ impl App {
             mode: Mode::Normal,
             help_scroll: 0,
             prefix_pending: false,
-            sidebar: cols >= 100,
+            sidebar: settings.sidebar,
+            settings_path,
             status: None,
             size: (cols, rows),
             prefix: prefix_byte(),
@@ -534,6 +586,22 @@ impl App {
 
     fn flash(&mut self, msg: impl Into<String>) {
         self.status = Some((msg.into(), Instant::now()));
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar = !self.sidebar;
+        let settings = Settings {
+            sidebar: self.sidebar,
+        };
+        let saved = match &self.settings_path {
+            Some(path) => settings.save(path),
+            None => Ok(()),
+        };
+        if let Err(e) = saved {
+            self.flash(format!("sidebar setting not saved: {}", e.kind()));
+        } else if self.sidebar && !self.sidebar_shown() {
+            self.flash("sidebar on (shown from 60 columns)");
+        }
     }
 
     /// Main area (right of the sidebar, above the status bar).
@@ -1674,7 +1742,7 @@ impl App {
                         .unwrap_or_default(),
                 )
             }
-            b"b" => self.sidebar = !self.sidebar,
+            b"b" => self.toggle_sidebar(),
             b"a" => self.mode = Mode::NeedsYou(0),
             b"m" => self.mode = Mode::Comms(String::new()),
             b"t" => {
@@ -2465,7 +2533,7 @@ impl App {
     fn help_text(&self) -> String {
         let p = prefix_name(self.prefix);
         if self.size.0 < 72 {
-            return format!("Prefix: {p}, then a key\n↑/↓ or wheel: scroll\nEsc or tap: close\n\nw  workspaces / close\nc  new shell tab\nA  new agent tab\na  questions for you\nm  messages\nn/p  next/previous tab\n1-9  select tab\nv  split right\ns  split down\nh/j/k/l  move focus\nz  zoom pane\nx  close pane\n&  close tab\nN  new workspace\n( / )  next workspace\n$  rename workspace\nS  sleep workspace\n,  rename tab\nH/J/K/L  resize split\nb  toggle sidebar\nt  take control\nd  detach (keep running)\n{p} {p}  send prefix");
+            return format!("Prefix: {p}, then a key\n↑/↓ or wheel: scroll\nEsc or tap: close\n\nw  workspaces / close\nc  new shell tab\nA  new agent tab\na  questions for you\nm  messages\nn/p  next/previous tab\n1-9  select tab\nv  split right\ns  split down\nh/j/k/l  move focus\nz  zoom pane\nx  close pane\n&  close tab\nN  new workspace\n( / )  next workspace\n$  rename workspace\nS  sleep workspace\n,  rename tab\nH/J/K/L  resize split\nb  sidebar on/off\nt  take control\nd  detach (keep running)\n{p} {p}  send prefix");
         }
         format!(
             "All commands: {p} then the key.\n\n\
@@ -2480,7 +2548,7 @@ impl App {
              S      sleep workspace (agents end, resume on wake; wake from the w list)\n\
              a      needs you: questions + blocked agents\n\
              m      messages (timeline, write @agent text)\n\
-             b      sidebar                  t   take control of the pane\n\
+             b      sidebar on/off           t   take control of the pane\n\
              d      detach (everything keeps running)\n\
              {p} {p}  send {p} to the pane\n\n\
              ↑/↓ scroll; Esc or any other key closes."
@@ -3182,7 +3250,91 @@ mod tests {
             Connector::new("/tmp/orch-unit-test-unused.sock".into(), None),
             tx,
             (80, 24),
+            None,
         )
+    }
+
+    /// An app 120 columns wide that keeps its settings in `path`.
+    fn app_with_settings(path: &Path) -> App {
+        let (tx, _) = mpsc::unbounded_channel();
+        App::new(
+            Connector::new("/tmp/orch-unit-test-unused.sock".into(), None),
+            tx,
+            (120, 40),
+            Some(path.to_path_buf()),
+        )
+    }
+
+    /// A fresh folder of this test's own; never the real `~/.config`.
+    fn temp_folder(name: &str) -> PathBuf {
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("orch-tui-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn press_prefix_b(app: &mut App) {
+        app.keys(vec![app.prefix, b'b']);
+    }
+
+    #[test]
+    fn sidebar_is_off_by_default_at_every_width() {
+        let dir = temp_folder("default");
+        let mut app = app_with_settings(&dir.join("tui.json"));
+        assert!(!app.sidebar);
+        assert!(!app.sidebar_shown());
+        for width in [40, 59, 60, 100, 200] {
+            app.size = (width, 40);
+            assert!(!app.sidebar_shown(), "width {width}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prefix_b_switches_the_sidebar_and_saves_it() {
+        let dir = temp_folder("toggle");
+        let path = dir.join("orchtool/tui.json");
+        let mut app = app_with_settings(&path);
+        press_prefix_b(&mut app);
+        assert!(app.sidebar);
+        assert!(app.status.is_none());
+        assert!(Settings::load(&path).sidebar);
+
+        let mut next = app_with_settings(&path);
+        assert!(next.sidebar);
+        for (width, shown) in [(59, false), (60, true), (120, true)] {
+            next.size = (width, 40);
+            assert_eq!(next.sidebar_shown(), shown, "width {width}");
+        }
+
+        press_prefix_b(&mut next);
+        assert!(!app_with_settings(&path).sidebar);
+
+        next.size = (54, 40);
+        press_prefix_b(&mut next);
+        let flashed = next.status.as_ref().map(|(m, _)| m.as_str());
+        assert_eq!(flashed, Some("sidebar on (shown from 60 columns)"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_settings_give_the_defaults_and_a_failed_save_is_flashed() {
+        let dir = temp_folder("invalid");
+        let path = dir.join("tui.json");
+        for bad in ["not json", r#"{"sidebar": "yes"}"#, ""] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(!app_with_settings(&path).sidebar, "{bad:?}");
+        }
+        // The settings folder would have to be a file: saving fails, the toggle stays.
+        let mut app = app_with_settings(&path.join("tui.json"));
+        press_prefix_b(&mut app);
+        assert!(app.sidebar);
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|(m, _)| m.starts_with("sidebar setting not saved: ")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

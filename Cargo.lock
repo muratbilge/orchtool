@@ -695,6 +695,7 @@ dependencies = [
  "libc",
  "orch-proto",
  "ratatui",
+ "serde",
  "serde_json",
  "tokio",
  "vt100",
