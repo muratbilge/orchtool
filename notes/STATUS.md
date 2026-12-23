@@ -8,7 +8,7 @@ started wide on the phone brought the sidebar up by itself when zoomed out past 
 `~/.config/orchtool/tui.json`). The width never switches it on; below 60 columns it stays hidden.
 Installed 2026-12-23 (only `orch` changed; orchd untouched). A TUI already running keeps the old rule until it is started again.
 The sidebar now also drops bus agents without a live pane not seen for 6 hours (same `STALE_MS` as `orch watch`;
-not installed yet): 120 `instaposter-claude-N` rows from a daily headless job. Open: orchd itself still keeps every
+installed 2026-12-23): 120 `instaposter-claude-N` rows from a daily headless job. Open: orchd itself still keeps every
 agent row for ever (`orch agents` shows them all).
 
 ## 2026-11-29 — Background work: three rules instead of seal / grace / per-session overflow — Claude (Opus)
