@@ -5,6 +5,8 @@
 orchd never removes a bus agent: the live daemon has 218 rows, most of them dead. Its lists for clients
 (`orch agents`, MCP `list_agents`, `orch watch`, UI events) now leave a row out when it was last seen more than 7 days
 ago, its pane is not a live pane of this orchd, and its pane is not in a sleeping workspace. **Nothing is deleted.**
+Rows with a `herdr:` pane are always listed: only `orch watch` can ask herdr whether that pane lives (Codex's check
+of aa687c3: a blocked herdr agent silent for 8 days would have left Kabuk with its dialog).
 The deletion attempt (`claude/agent-prune`, commit 70005aa) was rejected by Codex's review (three High findings):
 deleting read marks can hand an old answered question out again, and after a restart rows still name old pane ids,
 so a returning agent's row could be removed. A hidden agent keeps its name, read marks and mail, can still be sent

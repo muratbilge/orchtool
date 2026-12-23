@@ -31,7 +31,8 @@ fn send_enter_delay(kind: Option<&str>, text: &str) -> Duration {
 /// How long a conditional send's screen state counts as answered.
 const ANSWERED_FOR: Duration = Duration::from_secs(30);
 /// Lists for clients leave out an agent unseen for longer than this, unless its pane is live
-/// or in a sleeping workspace. Only the lists: the row stays in the bus.
+/// or in a sleeping workspace, or a herdr pane (only the client can tell whether that one is
+/// alive: `orch watch` asks herdr). Only the lists: the row stays in the bus.
 const AGENT_LIST_MAX_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
 
 /// Lock order (std mutexes; never take an earlier one while holding a later one, and never
@@ -292,9 +293,9 @@ impl Daemon {
         let (live, asleep) = self.live_and_asleep();
         rows.retain(|a| {
             now_ms - a.last_seen_ms <= AGENT_LIST_MAX_AGE_MS
-                || a.pane
-                    .as_ref()
-                    .is_some_and(|p| live.contains(p) || asleep.contains(p))
+                || a.pane.as_ref().is_some_and(|p| {
+                    live.contains(p) || asleep.contains(p) || p.starts_with("herdr:")
+                })
         });
         let panes = self.all_panes();
         for a in &mut rows {
@@ -1566,6 +1567,7 @@ mod agent_list_tests {
             ("b-week", None, 7 * day),
             ("c-live", Some(format!("orch:{}", pane.id)), 30 * day),
             ("d-gone", Some("orch:p999".to_string()), 30 * day),
+            ("e-herdr", Some("herdr:w1:p1".to_string()), 30 * day),
         ] {
             register(name, pane);
             seen(name, now - age);
@@ -1574,15 +1576,18 @@ mod agent_list_tests {
             let rows = d.agent_rows_at(now).unwrap();
             rows.into_iter().map(|a| a.name).collect()
         };
-        assert_eq!(listed(), ["b-week", "c-live"]);
-        assert_eq!(d.bus.agents().unwrap().len(), 4);
-        // A hidden agent still gets mail, and is listed under its name once it registers.
-        assert!(d
+        assert_eq!(listed(), ["b-week", "c-live", "e-herdr"]);
+        assert_eq!(d.bus.agents().unwrap().len(), 5);
+        // A hidden agent still gets mail: it is unread in its inbox when it registers again,
+        // and it is listed under its name.
+        let mail = d
             .bus
-            .send("murat", "a-old", "message", "hi", None, None)
-            .is_ok());
+            .send("murat", "a-old", "msg", "hi", None, None)
+            .unwrap();
         register("a-old", None);
-        assert_eq!(listed(), ["a-old", "b-week", "c-live"]);
+        let inbox = d.bus.inbox("a-old").unwrap();
+        assert!(inbox.iter().any(|m| m.id == mail.id));
+        assert_eq!(listed(), ["a-old", "b-week", "c-live", "e-herdr"]);
     }
 }
 

@@ -91,7 +91,7 @@ Built in Rust (stable) by Claude Code and Codex with Murat Bilge steering, for o
   machine through `ssh H orch proxy`; `ping` and `latency` measure the round trip.
 - **`orch-mcp`**, an MCP server for agents on the bus: `send_message`, `read_inbox`, `ask_human`,
   `wait_for_answer`, `post_status`, `list_agents`. Agent lists leave out an agent unseen for 7 days unless its pane
-  is live or asleep; nothing is deleted.
+  is live, asleep or a herdr pane; nothing is deleted.
 - **`orch-proto`**, the versioned JSON-lines protocol between them.
 
 ## Install
