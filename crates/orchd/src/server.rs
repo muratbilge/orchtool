@@ -7,7 +7,7 @@ use base64::Engine as _;
 use orch_proto::api::{AttachMode, AttachPane, NewPane, ReadSource, Request, Role, Stream};
 use orch_proto::client::{FrameReader, FrameWriter};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,6 +30,9 @@ fn send_enter_delay(kind: Option<&str>, text: &str) -> Duration {
 }
 /// How long a conditional send's screen state counts as answered.
 const ANSWERED_FOR: Duration = Duration::from_secs(30);
+/// Lists for clients leave out an agent unseen for longer than this, unless its pane is live
+/// or in a sleeping workspace. Only the lists: the row stays in the bus.
+const AGENT_LIST_MAX_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
 
 /// Lock order (std mutexes; never take an earlier one while holding a later one, and never
 /// hold one across an `.await`):
@@ -277,9 +280,22 @@ impl Daemon {
         }
     }
 
-    /// The bus agents, each with its orch pane's background work.
+    /// The bus agents for clients, each with its orch pane's background work. An agent unseen
+    /// for longer than `AGENT_LIST_MAX_AGE_MS` is left out unless its pane is live or asleep.
+    /// Its row stays in the bus, so it is listed again once it is seen.
     pub(crate) fn agent_rows(&self) -> anyhow::Result<Vec<orch_proto::api::AgentRow>> {
+        self.agent_rows_at(crate::bus::now_ms())
+    }
+
+    fn agent_rows_at(&self, now_ms: i64) -> anyhow::Result<Vec<orch_proto::api::AgentRow>> {
         let mut rows = self.bus.agents()?;
+        let (live, asleep) = self.live_and_asleep();
+        rows.retain(|a| {
+            now_ms - a.last_seen_ms <= AGENT_LIST_MAX_AGE_MS
+                || a.pane
+                    .as_ref()
+                    .is_some_and(|p| live.contains(p) || asleep.contains(p))
+        });
         let panes = self.all_panes();
         for a in &mut rows {
             let Some(id) = a.pane.as_deref().and_then(|p| p.strip_prefix("orch:")) else {
@@ -292,19 +308,27 @@ impl Daemon {
         Ok(rows)
     }
 
-    pub fn expire_questions(&self) -> anyhow::Result<usize> {
+    /// The panes (as `orch:pN`) whose program runs, and those in a sleeping workspace.
+    /// Live is read first: a sleep records its sleeper before it ends a pane, so a pane no
+    /// longer live is then found asleep.
+    fn live_and_asleep(&self) -> (HashSet<String>, HashSet<String>) {
         let live = self
             .all_panes()
             .iter()
             .filter(|p| p.exit_code().is_none())
             .map(|p| format!("orch:{}", p.id))
             .collect();
-        // An agent in a sleeping workspace keeps its questions: answered, they wait for it.
         let asleep = self
             .asleep_panes()
             .into_iter()
             .map(|p| format!("orch:{p}"))
             .collect();
+        (live, asleep)
+    }
+
+    pub fn expire_questions(&self) -> anyhow::Result<usize> {
+        // An agent in a sleeping workspace keeps its questions: answered, they wait for it.
+        let (live, asleep) = self.live_and_asleep();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1489,6 +1513,76 @@ mod background_report_tests {
             assert!(d.handle(report(in_shared, agent)).await.is_err());
         }
         d.handle(report(in_dedicated, "codex")).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod agent_list_tests {
+    use super::*;
+    use orch_proto::api::RegisterAgent;
+
+    #[tokio::test]
+    async fn long_unseen_agents_are_left_out_of_lists_but_stay_in_the_bus() {
+        let d = Daemon::new(100, Arc::new(Bus::in_memory().unwrap()));
+        struct Guard(Arc<Daemon>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.kill_all();
+            }
+        }
+        let _guard = Guard(Arc::clone(&d));
+        let pane = d
+            .new_pane(NewPane {
+                argv: vec!["sleep".into(), "120".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let day = 24 * 3600 * 1000;
+        let now = crate::bus::now_ms();
+        let register = |name: &str, pane: Option<String>| {
+            d.bus
+                .register(&RegisterAgent {
+                    kind: "shell".into(),
+                    pane,
+                    name: Some(name.into()),
+                    cwd: None,
+                    instance: None,
+                })
+                .unwrap();
+        };
+        let seen = |name: &str, ms: i64| {
+            d.bus
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE agents SET last_seen = ?2 WHERE name = ?1",
+                    rusqlite::params![name, ms],
+                )
+                .unwrap();
+        };
+        for (name, pane, age) in [
+            ("a-old", None, 7 * day + 1),
+            ("b-week", None, 7 * day),
+            ("c-live", Some(format!("orch:{}", pane.id)), 30 * day),
+            ("d-gone", Some("orch:p999".to_string()), 30 * day),
+        ] {
+            register(name, pane);
+            seen(name, now - age);
+        }
+        let listed = || -> Vec<String> {
+            let rows = d.agent_rows_at(now).unwrap();
+            rows.into_iter().map(|a| a.name).collect()
+        };
+        assert_eq!(listed(), ["b-week", "c-live"]);
+        assert_eq!(d.bus.agents().unwrap().len(), 4);
+        // A hidden agent still gets mail, and is listed under its name once it registers.
+        assert!(d
+            .bus
+            .send("murat", "a-old", "message", "hi", None, None)
+            .is_ok());
+        register("a-old", None);
+        assert_eq!(listed(), ["a-old", "b-week", "c-live"]);
     }
 }
 

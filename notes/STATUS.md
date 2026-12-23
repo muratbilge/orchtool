@@ -1,5 +1,15 @@
 # Status
 
+## 2026-12-23 — orchd leaves agents unseen for 7 days out of its lists — Claude (Sonnet)
+
+orchd never removes a bus agent: the live daemon has 218 rows, most of them dead. Its lists for clients
+(`orch agents`, MCP `list_agents`, `orch watch`, UI events) now leave a row out when it was last seen more than 7 days
+ago, its pane is not a live pane of this orchd, and its pane is not in a sleeping workspace. **Nothing is deleted.**
+The deletion attempt (`claude/agent-prune`, commit 70005aa) was rejected by Codex's review (three High findings):
+deleting read marks can hand an old answered question out again, and after a restart rows still name old pane ids,
+so a returning agent's row could be removed. A hidden agent keeps its name, read marks and mail, can still be sent
+messages, and is listed again once it is seen. Not installed; takes effect at the next orchd restart.
+
 ## 2026-12-23 — TUI: the sidebar is a saved option — Claude (Sonnet)
 
 The left sidebar's flag came from the width at start (≥ 100 columns) and it was drawn from 60: a TUI that
@@ -8,8 +18,8 @@ started wide on the phone brought the sidebar up by itself when zoomed out past 
 `~/.config/orchtool/tui.json`). The width never switches it on; below 60 columns it stays hidden.
 Installed 2026-12-23 (only `orch` changed; orchd untouched). A TUI already running keeps the old rule until it is started again.
 The sidebar now also drops bus agents without a live pane not seen for 6 hours (same `STALE_MS` as `orch watch`;
-installed 2026-12-23): 120 `instaposter-claude-N` rows from a daily headless job. Open: orchd itself still keeps every
-agent row for ever (`orch agents` shows them all).
+installed 2026-12-23): 120 `instaposter-claude-N` rows from a daily headless job. orchd's own lists:
+see "orchd leaves agents unseen for 7 days out of its lists" above.
 
 ## 2026-11-29 — Background work: three rules instead of seal / grace / per-session overflow — Claude (Opus)
 

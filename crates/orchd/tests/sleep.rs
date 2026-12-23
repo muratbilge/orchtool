@@ -646,6 +646,23 @@ async fn mail_tasks_and_questions_wait_for_a_sleeping_agent() {
         },
     )
     .await;
+    // Unseen for a month, but its workspace sleeps: still listed.
+    rusqlite::Connection::open(d.dir.join("db"))
+        .unwrap()
+        .execute(
+            "UPDATE agents SET last_seen = last_seen - ?1 WHERE name = 'proj-claude'",
+            [30i64 * 24 * 3600 * 1000],
+        )
+        .unwrap();
+    let v = req(&d, Request::ListAgents {}).await.unwrap();
+    assert!(
+        v["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "proj-claude"),
+        "{v}"
+    );
     // Mail for it, a task for its workspace (by label, accepted while asleep), a question it
     // asked before (via the bus directly: it stays open).
     req(
