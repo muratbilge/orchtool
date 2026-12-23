@@ -26,8 +26,8 @@ const REFRESH: Duration = Duration::from_secs(15);
 const HEARTBEAT: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(5);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Agents without a live pane disappear from the phone after this long without a sign of life.
-const STALE_MS: i64 = 6 * 3600 * 1000;
+/// Without a live pane, an agent unseen this long leaves the watch stream and the TUI sidebar.
+pub(crate) const STALE_MS: i64 = 6 * 3600 * 1000;
 const TIMELINE: usize = 40;
 const SCREEN_LINES: usize = 60;
 
