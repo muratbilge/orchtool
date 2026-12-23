@@ -6,7 +6,7 @@ The left sidebar's flag came from the width at start (≥ 100 columns) and it wa
 started wide on the phone brought the sidebar up by itself when zoomed out past 60 columns. Now it is an option,
 **off by default**: only prefix `b` switches it, and it is saved in `$XDG_CONFIG_HOME/orchtool/tui.json` (else
 `~/.config/orchtool/tui.json`). The width never switches it on; below 60 columns it stays hidden.
-Not installed yet.
+Installed 2026-12-23 (only `orch` changed; orchd untouched). A TUI already running keeps the old rule until it is started again.
 
 ## 2026-11-29 — Background work: three rules instead of seal / grace / per-session overflow — Claude (Opus)
 
