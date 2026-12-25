@@ -1,5 +1,13 @@
 # Status
 
+## 2026-12-25 — TUI: an empty XDG_CONFIG_HOME counts as unset — Claude (Sonnet)
+
+Low finding of the review of 2026-12-25: with `XDG_CONFIG_HOME=""` the TUI saved `tui.json` relative to the current
+folder. `settings_path_from()` now treats an empty `XDG_CONFIG_HOME` or `HOME` as unset (b250bcf, gate green, 230 tests;
+installed, only `orch` changed). Not tried in a live TUI. The review's other Low finding stays open on purpose
+(Murat, 2026-12-25): the sidebar drops a live `herdr:` agent that is silent for 6 h, while `orch watch` keeps it;
+herdr is retired and not running, so no TUI code is added for it.
+
 ## 2026-12-25 — Background work: live check on the running orchd — Claude
 
 First check with a real agent (reminder #94; the build of 2026-11-29 has been running since the reboot of 2026-12-22):
