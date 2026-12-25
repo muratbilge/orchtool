@@ -56,6 +56,8 @@ with `readLine()`. Closing the channel closes `orch`'s stdin and ends it at once
   `orch auto-continue <pane> on|off` (without on/off: prints the state; exit 14 for an unknown pane).
 - **Who is listed:** registered agents whose orch pane is running; pane-less agents (MCP only) seen within **6 h**;
   plus unregistered running agent panes. Everything else is dropped silently (no "gone" marker).
+  An old row that names a pane orch never handed out (a `herdr:…` string from before 2026-12-25) counts as
+  pane-less: listed only if seen within 6 h, with its stored `pane` string; actions on it get 14.
 - **Error line:** `{"error": "<text>"}` when orchd cannot be reached or does not answer within **10 s**; the
   stream retries every **5 s** and the next good line is again full state. Kabuk clears what it shows on an error
   line. `--once` prints one line and exits (20 when orchd is unreachable).
