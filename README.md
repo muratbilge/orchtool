@@ -91,7 +91,7 @@ Built in Rust (stable) by Claude Code and Codex with Murat Bilge steering, for o
   machine through `ssh H orch proxy`; `ping` and `latency` measure the round trip.
 - **`orch-mcp`**, an MCP server for agents on the bus: `send_message`, `read_inbox`, `ask_human`,
   `wait_for_answer`, `post_status`, `list_agents`. Agent lists leave out an agent unseen for 7 days unless its pane
-  is live, asleep or a herdr pane; nothing is deleted.
+  is live or asleep; nothing is deleted.
 - **`orch-proto`**, the versioned JSON-lines protocol between them.
 
 ## Install
@@ -156,7 +156,7 @@ Rust stable via rustup with rustfmt and clippy (`rust-toolchain.toml`). The scri
   this way; configuring a hook does not retroactively identify it.
 
   Merge this **additional** entry into `~/.codex/hooks.json`'s `hooks.SessionStart` array;
-  retain the existing herdr entry and any other hooks. Use your installed absolute orch path:
+  retain any other hooks. Use your installed absolute orch path:
 
   ```json
   { "hooks": [{ "type": "command", "command": "/home/murat/.local/bin/orch hook --kind codex", "timeout": 5 }] }

@@ -1,5 +1,4 @@
 //! orch protocol: versioned JSON-lines frames over a Unix socket (or `ssh host orch proxy`).
-//! This is not the herdr compatibility protocol (that comes in phase 3).
 
 pub mod api;
 pub mod client;

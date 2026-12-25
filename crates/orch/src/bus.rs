@@ -305,7 +305,7 @@ pub async fn ask(
     Ok(())
 }
 
-/// The local orch pane (`orch:pN`) of `ORCH_PANE`, else None (herdr, none, malformed).
+/// The local orch pane (`orch:pN`) of `ORCH_PANE`, else None (unset, malformed).
 fn local_pane(pane: Option<&str>) -> Option<&str> {
     let p = pane?.strip_prefix("orch:")?;
     p.strip_prefix('p')
@@ -614,7 +614,7 @@ mod session_tests {
                 Some(*id)
             );
             assert!(codex_session(&ev, None).is_none());
-            assert!(codex_session(&ev, Some("herdr:p1")).is_none());
+            assert!(codex_session(&ev, Some("other:p1")).is_none());
         }
         for ev in [
             json!({"hook_event_name":"Stop","session_id":ids[0]}),
@@ -842,7 +842,7 @@ mod background_tests {
         assert_eq!(local_pane(Some("orch:p12")), Some("p12"));
         for p in [
             None,
-            Some("herdr:w1:p1"),
+            Some("other:w1:p1"),
             Some("orch:x1"),
             Some("orch:p"),
             Some("p1"),

@@ -778,7 +778,7 @@ mod tests {
         );
         // Another pane in the same project → numbered.
         assert_eq!(
-            reg(&bus, "claude", "herdr:w1:p1", "/projects/paperscanner"),
+            reg(&bus, "claude", "orch:p3", "/projects/paperscanner"),
             "paperscanner-claude-2"
         );
         assert_eq!(

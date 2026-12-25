@@ -31,8 +31,7 @@ fn send_enter_delay(kind: Option<&str>, text: &str) -> Duration {
 /// How long a conditional send's screen state counts as answered.
 const ANSWERED_FOR: Duration = Duration::from_secs(30);
 /// Lists for clients leave out an agent unseen for longer than this, unless its pane is live
-/// or in a sleeping workspace, or a herdr pane (only the client can tell whether that one is
-/// alive: `orch watch` asks herdr). Only the lists: the row stays in the bus.
+/// or in a sleeping workspace. Only the lists: the row stays in the bus.
 const AGENT_LIST_MAX_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
 
 /// Lock order (std mutexes; never take an earlier one while holding a later one, and never
@@ -293,9 +292,9 @@ impl Daemon {
         let (live, asleep) = self.live_and_asleep();
         rows.retain(|a| {
             now_ms - a.last_seen_ms <= AGENT_LIST_MAX_AGE_MS
-                || a.pane.as_ref().is_some_and(|p| {
-                    live.contains(p) || asleep.contains(p) || p.starts_with("herdr:")
-                })
+                || a.pane
+                    .as_ref()
+                    .is_some_and(|p| live.contains(p) || asleep.contains(p))
         });
         let panes = self.all_panes();
         for a in &mut rows {
@@ -883,8 +882,8 @@ async fn follow_log(
 /// into its pane — but only when it is provably safe (phase-2 review):
 /// 1. its bus status is idle or unknown, and is atomically switched to working (a newer
 ///    working/blocked status is never overwritten),
-/// 2. the pane itself says idle right before typing (orch pane: screen detection; herdr pane:
-///    herdr's own agent_status), so nothing is typed into a permission prompt or a shell,
+/// 2. the pane itself says idle right before typing (screen detection), so nothing is typed into
+///    a permission prompt or a shell,
 /// 3. Enter is pressed only if the text got in AND the pane still is not blocked.
 ///
 /// Claude agents also get their messages via the Stop hook; Codex has no hooks, so this is
@@ -924,23 +923,9 @@ pub fn start_nudger(daemon: Arc<Daemon>) {
 }
 
 /// Pane-side readiness: `Some(true)` idle, `Some(false)` busy/blocked/gone, `None` unknown.
-async fn pane_idle(daemon: &Daemon, pane: &str) -> Option<bool> {
-    if let Some(id) = pane.strip_prefix("orch:") {
-        let p = daemon.find(id).ok()?;
-        return Some(p.detect() == crate::detect::Detected::Idle);
-    }
-    if let Some(id) = pane.strip_prefix("herdr:") {
-        let herdr = std::env::var("ORCH_HERDR").unwrap_or_else(|_| "herdr".into());
-        let out = tokio::process::Command::new(&herdr)
-            .args(["agent", "get", id])
-            .output()
-            .await
-            .ok()?;
-        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-        let status = v["result"]["agent"]["agent_status"].as_str()?;
-        return Some(status == "idle");
-    }
-    None
+fn pane_idle(daemon: &Daemon, pane: &str) -> Option<bool> {
+    let p = daemon.find(pane.strip_prefix("orch:")?).ok()?;
+    Some(p.detect() == crate::detect::Detected::Idle)
 }
 
 async fn nudge(daemon: &Daemon, agent: &str, pane: &str, text: &str) {
@@ -951,7 +936,7 @@ async fn nudge(daemon: &Daemon, agent: &str, pane: &str, text: &str) {
     {
         return;
     }
-    if pane_idle(daemon, pane).await != Some(true) {
+    if pane_idle(daemon, pane) != Some(true) {
         return;
     }
     let claimed = daemon.bus.set_status_if(
@@ -974,25 +959,6 @@ async fn nudge(daemon: &Daemon, agent: &str, pane: &str, text: &str) {
             return;
         }
         p.write(b"\r".to_vec());
-    } else if let Some(id) = pane.strip_prefix("herdr:") {
-        let herdr = std::env::var("ORCH_HERDR").unwrap_or_else(|_| "herdr".into());
-        let typed = tokio::process::Command::new(&herdr)
-            .args(["pane", "send-text", id, text])
-            .output()
-            .await
-            .is_ok_and(|o| o.status.success());
-        if !typed {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(ENTER_DELAY_MS)).await;
-        // Fail closed: Enter only if herdr still reports the agent idle.
-        if pane_idle(daemon, pane).await != Some(true) {
-            return;
-        }
-        let _ = tokio::process::Command::new(&herdr)
-            .args(["pane", "send-keys", id, "Enter"])
-            .output()
-            .await;
     }
 }
 
@@ -1567,6 +1533,7 @@ mod agent_list_tests {
             ("b-week", None, 7 * day),
             ("c-live", Some(format!("orch:{}", pane.id)), 30 * day),
             ("d-gone", Some("orch:p999".to_string()), 30 * day),
+            // A row from before orch had its own panes: hidden like any other without one.
             ("e-herdr", Some("herdr:w1:p1".to_string()), 30 * day),
         ] {
             register(name, pane);
@@ -1576,7 +1543,7 @@ mod agent_list_tests {
             let rows = d.agent_rows_at(now).unwrap();
             rows.into_iter().map(|a| a.name).collect()
         };
-        assert_eq!(listed(), ["b-week", "c-live", "e-herdr"]);
+        assert_eq!(listed(), ["b-week", "c-live"]);
         assert_eq!(d.bus.agents().unwrap().len(), 5);
         // A hidden agent still gets mail: it is unread in its inbox when it registers again,
         // and it is listed under its name.
@@ -1587,7 +1554,7 @@ mod agent_list_tests {
         register("a-old", None);
         let inbox = d.bus.inbox("a-old").unwrap();
         assert!(inbox.iter().any(|m| m.id == mail.id));
-        assert_eq!(listed(), ["a-old", "b-week", "c-live", "e-herdr"]);
+        assert_eq!(listed(), ["a-old", "b-week", "c-live"]);
     }
 }
 

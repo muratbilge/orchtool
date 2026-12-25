@@ -297,79 +297,11 @@ async fn run(cli: Cli) -> Result<()> {
     if let Cmd::Proxy { mux } = cli.cmd {
         return proxy(&socket, mux).await;
     }
-    let herdr_pane = match &cli.cmd {
-        Cmd::Read { pane, .. } | Cmd::Send { pane, .. } => pane.starts_with("herdr:"),
-        _ => false,
-    };
-    if cli_host.is_some() && (herdr_pane || matches!(cli.cmd, Cmd::Watch { .. })) {
-        anyhow::bail!(
-            "--host is not supported for `orch watch` or herdr panes: run it there (ssh HOST orch …)"
-        );
+    if cli_host.is_some() && matches!(cli.cmd, Cmd::Watch { .. }) {
+        anyhow::bail!("--host is not supported for `orch watch`: run it there (ssh HOST orch …)");
     }
     if let Cmd::Watch { once, .. } = cli.cmd {
         return watch::run(&socket, once).await;
-    }
-    // herdr panes (as agents on the bus name them) are read and typed into through herdr.
-    match &cli.cmd {
-        Cmd::Read {
-            pane,
-            lines,
-            hash,
-            unwrapped,
-            ..
-        } if pane.starts_with("herdr:") => {
-            anyhow::ensure!(
-                !unwrapped,
-                "--unwrapped requires an orch pane (herdr does not expose wrap metadata)"
-            );
-            let id = &pane["herdr:".len()..];
-            let text = watch::herdr_read(id, *lines)
-                .await
-                .context("herdr pane read failed")?;
-            if *hash {
-                println!("hash:{}", orch_proto::api::text_hash(&text));
-            }
-            print!("{text}");
-            return Ok(());
-        }
-        Cmd::Send {
-            pane,
-            text,
-            enter,
-            keys,
-            expect,
-            lines,
-        } if pane.starts_with("herdr:") => {
-            let id = &pane["herdr:".len()..];
-            // Best effort for herdr: re-read and compare right before typing (not atomic).
-            if let Some(expect) = expect {
-                let now = watch::herdr_read(id, *lines)
-                    .await
-                    .context("herdr pane read failed")?;
-                if &orch_proto::api::text_hash(&now) != expect {
-                    return Err(exit::CliError::Changed(
-                        "the pane's screen changed: not sent".into(),
-                    )
-                    .into());
-                }
-            }
-            if let Some(t) = text {
-                watch::herdr(&["pane", "send-text", id, t])
-                    .await
-                    .context("herdr pane send-text failed")?;
-            }
-            let mut keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-            if *enter {
-                keys.push("Enter");
-            }
-            for k in keys {
-                watch::herdr(&["pane", "send-keys", id, k])
-                    .await
-                    .with_context(|| format!("herdr pane send-keys {k} failed"))?;
-            }
-            return Ok(());
-        }
-        _ => {}
     }
     if let Cmd::Hook { kind } = &cli.cmd {
         bus::hook(&socket, kind).await;

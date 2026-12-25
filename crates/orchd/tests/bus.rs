@@ -75,7 +75,6 @@ impl Env {
             .env("ORCH_AGENT", agent)
             .env("HOME", &self.dir)
             .env_remove("ORCH_PANE")
-            .env_remove("HERDR_PANE_ID")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -708,6 +707,32 @@ async fn question_close_cli_exit_codes_and_pane_exit_expiration() {
         }
     }
     panic!("exit did not expire the question");
+}
+
+/// A pane string in a form orch never hands out (old rows still name such panes) is just a
+/// pane that does not exist: exit 14, whatever the options.
+#[tokio::test]
+async fn read_and_send_to_a_foreign_pane_string_find_no_pane() {
+    let mut env = Env::new("foreign-pane");
+    env.start().await;
+    for args in [
+        &["read", "herdr:w1:p1"][..],
+        &["read", "herdr:w1:p1", "--hash"],
+        &["read", "herdr:w1:p1", "--unwrapped"],
+        &["send", "herdr:w1:p1", "hi", "--enter"],
+        &["send", "herdr:w1:p1", "1", "--expect", "0000000000000000"],
+    ] {
+        let out = Command::new(bin("orch"))
+            .arg("--socket")
+            .arg(&env.socket)
+            .args(args)
+            .env("HOME", &env.dir)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(14), "{args:?}: {err}");
+        assert!(err.contains("no pane \"herdr:w1:p1\""), "{args:?}: {err}");
+    }
 }
 
 #[tokio::test]
