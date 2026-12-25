@@ -25,6 +25,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use ratatui::Terminal;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -180,9 +181,18 @@ impl Settings {
 }
 
 fn settings_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
+    settings_path_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn settings_path_from(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    // The XDG spec: set but empty counts as unset (it would give a path relative to here).
+    let set = |v: Option<OsString>| v.filter(|v| !v.is_empty());
+    let base = set(xdg)
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        .or_else(|| set(home).map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("orchtool/tui.json"))
 }
 
@@ -3314,6 +3324,20 @@ mod tests {
         for (name, listed) in [("recent", true), ("stale", false), ("edge", true)] {
             assert_eq!(rows.iter().any(|r| r.contains(name)), listed, "{name}");
         }
+    }
+
+    #[test]
+    fn empty_xdg_config_home_counts_as_unset() {
+        let path = |xdg: Option<&str>, home: Option<&str>| {
+            settings_path_from(xdg.map(Into::into), home.map(Into::into))
+        };
+        let in_xdg = Some(PathBuf::from("/x/orchtool/tui.json"));
+        let in_home = Some(PathBuf::from("/h/.config/orchtool/tui.json"));
+        assert_eq!(path(Some("/x"), Some("/h")), in_xdg);
+        assert_eq!(path(Some(""), Some("/h")), in_home);
+        assert_eq!(path(None, Some("/h")), in_home);
+        assert_eq!(path(None, None), None);
+        assert_eq!(path(Some(""), Some("")), None);
     }
 
     fn press_prefix_b(app: &mut App) {
