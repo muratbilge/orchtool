@@ -1,5 +1,18 @@
 # Status
 
+## 2026-12-25 — herdr support removed — Claude (Opus)
+
+Murat: "remove herdr completely". herdr itself is uninstalled from the DevBox (binary, config, its hooks for Claude
+Code and Codex, the `herdr-codex-continue` cron job). In orchtool (30a94d4, c82b14d, merge e05b0e0) no code starts
+`herdr`, reads `ORCH_HERDR` / `HERDR_PANE_ID` or treats a `herdr:` pane string specially: `orch read/send herdr:…`
+end in "no pane" (exit 14), `orch watch` no longer asks herdr which panes live, orchd's nudge and its 7-day list
+rule lost their herdr branches, `CliError::Changed` is gone (exit 10 stays: orchd's own "changed" for orch panes).
+**Old rows stay:** the live bus has two rows with a `herdr:` pane; they count as rows without a live pane (hidden
+from orchd's lists after 7 days, from `orch watch` and the sidebar after 6 h). This also closes the sidebar gap noted
+below. Gate green twice (231 tests), reviewed by a code-reviewer subagent (no High/Medium; one contract wording fix).
+Codex was at its stop (8 % left) and has not reviewed this. Installed 2026-12-25 19:13; **the running orchd keeps
+the old build until its next restart.** Not done: Kabuk's own herdr fallback (`/projects/kabuk`).
+
 ## 2026-12-25 — TUI: an empty XDG_CONFIG_HOME counts as unset — Claude (Sonnet)
 
 Low finding of the review of 2026-12-25: with `XDG_CONFIG_HOME=""` the TUI saved `tui.json` relative to the current
