@@ -1,5 +1,14 @@
 # Status
 
+## 2026-12-25 — Background work: live check on the running orchd — Claude
+
+First check with a real agent (reminder #94; the build of 2026-11-29 has been running since the reboot of 2026-12-22):
+an idle Claude (its turn ended) with one running subagent showed `idle +1` in `orch agents` (background entry
+`kind: subagent`, label `haiku-helper`), `orch ws sleep --dry-run` named it ("has 1 background task running (subagent
+haiku-helper for 2 min): they end and are not resumed"), and the unforced `orch ws sleep` was refused with `ws_busy`,
+exit 15; the workspace stayed awake. After the subagent ended the entry was gone. Not checked: a background shell,
+Codex (its hook entries are still missing), the idle sleep timer (not built).
+
 ## 2026-12-23 — orchd leaves agents unseen for 7 days out of its lists — Claude (Sonnet)
 
 orchd never removes a bus agent: the live daemon has 218 rows, most of them dead. Its lists for clients
