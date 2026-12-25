@@ -1,4 +1,4 @@
-//! `orch` — the full-screen workspace TUI (the herdr replacement).
+//! `orch` — the full-screen workspace TUI.
 //!
 //! Layout and agent state live in orchd; this client renders them. Every pane shown here is an
 //! attach stream (the same row-diff sync as `orch attach`) fed into a local vt100 screen, so

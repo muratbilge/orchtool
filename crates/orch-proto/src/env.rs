@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Variables that belong to the session a command was started from (an agent's Claude Code,
-/// a herdr / tmux / screen pane, an orch pane), never to a new pane or to orchd. A Claude Code
+/// a tmux / screen pane, an orch pane), never to a new pane or to orchd. A Claude Code
 /// that inherits `CLAUDE_CODE_CHILD_SESSION` & co. takes itself for a sub-session of another
 /// one (no transcript saving, wrong session id).
 pub const SESSION_VARS: &[&str] = &[
@@ -33,7 +33,7 @@ pub const SESSION_VARS: &[&str] = &[
 ];
 
 pub fn is_session_var(k: &str) -> bool {
-    k.starts_with("HERDR_") || k.starts_with("TMUX") || SESSION_VARS.contains(&k)
+    k.starts_with("TMUX") || SESSION_VARS.contains(&k)
 }
 
 /// The login shell's environment (`$SHELL -lc 'env -0'`, 3 s at most), once per process.
@@ -186,7 +186,7 @@ mod tests {
         let m: HashMap<_, _> = merge(Vec::new(), &login).into_iter().collect();
         assert!(!m.contains_key("CLAUDE_CODE_CHILD_SESSION"));
         assert_eq!(m["X"], "y");
-        assert!(is_session_var("CLAUDECODE") && is_session_var("HERDR_PANE_ID"));
+        assert!(is_session_var("CLAUDECODE") && is_session_var("TMUX_PANE"));
         assert!(!is_session_var("PATH"));
         assert!(is_session_var("ORCH_AGENT"));
         let login = HashMap::from([("ORCH_AGENT".into(), "parent".into())]);

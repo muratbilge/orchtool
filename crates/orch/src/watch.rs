@@ -151,12 +151,7 @@ async fn snapshot(c: &mut Conn) -> Result<String> {
         .await?["messages"]
             .clone(),
     )?;
-    let herdr_alive = if agents.iter().any(|a| herdr_pane(a).is_some()) {
-        herdr_panes().await
-    } else {
-        None
-    };
-    let list = merge(&agents, &panes, &session, herdr_alive.as_ref(), now_ms());
+    let list = merge(&agents, &panes, &session, now_ms());
     // The text of every waiting agent's pane, so the phone can show and answer its dialog.
     let mut screens = serde_json::Map::new();
     for a in &list {
@@ -369,18 +364,8 @@ fn hhmm(t: i64) -> String {
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
-fn herdr_pane(a: &AgentRow) -> Option<&str> {
-    a.pane.as_deref()?.strip_prefix("herdr:")
-}
-
 /// Bus agents joined with orch panes and the layout, plus agent panes nobody registered.
-fn merge(
-    agents: &[AgentRow],
-    panes: &[PaneInfo],
-    session: &Session,
-    herdr_alive: Option<&HashSet<String>>,
-    now: i64,
-) -> Vec<Value> {
+fn merge(agents: &[AgentRow], panes: &[PaneInfo], session: &Session, now: i64) -> Vec<Value> {
     let by_id: HashMap<&str, &PaneInfo> = panes.iter().map(|p| (p.id.as_str(), p)).collect();
     let place = |pane: &str| -> (String, u64, bool) {
         match session.locate(pane) {
@@ -429,15 +414,6 @@ fn merge(
                     _ => continue, // its pane is gone
                 }
             }
-            Some(p) if p.starts_with("herdr:") => match herdr_alive {
-                Some(alive) => {
-                    if !alive.contains(&p["herdr:".len()..]) {
-                        continue;
-                    }
-                    true
-                }
-                None => false,
-            },
             _ => false,
         };
         if !live && now - a.last_seen_ms > STALE_MS {
@@ -493,77 +469,8 @@ fn merge(
     out
 }
 
-/// herdr's executable: $ORCH_HERDR, else on PATH, else ~/.local/bin/herdr (SSH exec has a short PATH).
-pub(crate) fn herdr_bin() -> String {
-    if let Ok(h) = std::env::var("ORCH_HERDR") {
-        return h;
-    }
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("herdr").is_file()));
-    if on_path {
-        return "herdr".into();
-    }
-    std::env::var("HOME").map_or("herdr".into(), |h| format!("{h}/.local/bin/herdr"))
-}
-
-pub(crate) async fn herdr(args: &[&str]) -> Option<String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(herdr_bin())
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Recent text of a herdr pane (what `orch read herdr:ID` prints and hashes).
-pub(crate) async fn herdr_read(id: &str, lines: usize) -> Option<String> {
-    let n = lines.to_string();
-    herdr(&["pane", "read", id, "--source", "recent", "--lines", &n]).await
-}
-
-/// How long herdr's pane list is reused: asking herdr costs 40-80 ms and a process, and a
-/// snapshot runs on every hint (often several per second).
-const HERDR_CACHE: Duration = Duration::from_secs(15);
-
-/// The ids of herdr's live panes (cached for [`HERDR_CACHE`]); None when herdr can't be asked.
-async fn herdr_panes() -> Option<HashSet<String>> {
-    type Cache = std::sync::Mutex<Option<(Instant, Option<HashSet<String>>)>>;
-    static CACHE: Cache = std::sync::Mutex::new(None);
-    if let Some((at, v)) = CACHE.lock().unwrap().as_ref() {
-        if at.elapsed() < HERDR_CACHE {
-            return v.clone();
-        }
-    }
-    let v = herdr_panes_now().await;
-    *CACHE.lock().unwrap() = Some((Instant::now(), v.clone()));
-    v
-}
-
-async fn herdr_panes_now() -> Option<HashSet<String>> {
-    let v: Value = serde_json::from_str(herdr(&["pane", "list"]).await?.trim()).ok()?;
-    Some(
-        v["result"]["panes"]
-            .as_array()?
-            .iter()
-            .filter_map(|p| p["pane_id"].as_str().map(String::from))
-            .collect(),
-    )
-}
-
-/// Recent text of a pane given as `orch:pN`, `pN` or `herdr:ID`.
+/// Recent text of a pane given as `orch:pN` or `pN`.
 pub(crate) async fn read_pane(c: &mut Conn, pane: &str, lines: usize) -> Option<String> {
-    if let Some(id) = pane.strip_prefix("herdr:") {
-        return herdr_read(id, lines).await;
-    }
     let id = pane.strip_prefix("orch:").unwrap_or(pane);
     let v = c
         .request(&Request::Read(orch_proto::api::ReadPane {
@@ -687,14 +594,14 @@ mod tests {
     fn a_limited_agent_says_when_it_continues() {
         let mut p = pane("p1", Some("codex"), Some("limited"));
         p.limit_reset = Some(1_000_000);
-        let list = merge(&[], &[p.clone()], &session_p1(), None, 0);
+        let list = merge(&[], &[p.clone()], &session_p1(), 0);
         assert_eq!(list[0]["status"], "limited");
         assert_eq!(list[0]["limit_reset"], 1_000_000_000i64);
         assert_eq!(list[0]["auto_continue"], true);
         let text = list[0]["status_text"].as_str().unwrap();
         assert!(text.starts_with("usage limit · continues "), "{text}");
         p.auto_continue = false;
-        let list = merge(&[], &[p], &session_p1(), None, 0);
+        let list = merge(&[], &[p], &session_p1(), 0);
         assert!(list[0]["status_text"]
             .as_str()
             .unwrap()
@@ -714,17 +621,19 @@ mod tests {
             agent("gone", Some("orch:p9"), "idle", now),
             agent("old-mcp", None, "idle", now - STALE_MS - 1),
             agent("mcp", None, "idle", now - 1000),
-            agent("h", Some("herdr:w1:p1"), "idle", 0),
-            agent("h-dead", Some("herdr:w9:p1"), "idle", now),
+            // Old rows naming a pane that is not orch's: only their age counts.
+            agent("h", Some("herdr:w1:p1"), "idle", now - 1000),
+            agent("h-old", Some("herdr:w9:p1"), "idle", now - STALE_MS - 1),
         ];
-        let alive: HashSet<String> = ["w1:p1".to_string()].into();
-        let out = merge(&agents, &panes, &session, Some(&alive), now);
+        let out = merge(&agents, &panes, &session, now);
         let names: Vec<&str> = out.iter().map(|a| a["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["a", "mcp", "h", "codex-p2"]);
         assert_eq!(out[0]["status"], "blocked", "the screen's dialog wins");
         assert_eq!(out[0]["workspace"], "proj");
         assert_eq!(out[0]["workspace_number"], 1);
         assert_eq!(out[0]["focused"], true);
+        assert_eq!(out[2]["pane"], "herdr:w1:p1", "the stored string stays");
+        assert_eq!(out[2]["workspace_number"], 0);
         assert_eq!(out[3]["registered"], false);
         assert_eq!(out[3]["pane"], "orch:p2");
     }
@@ -741,7 +650,7 @@ mod tests {
         }];
         let panes = vec![p1, pane("p2", Some("codex"), Some("idle"))];
         let agents = vec![agent("a", Some("orch:p1"), "idle", 1000)];
-        let out = merge(&agents, &panes, &session, None, 2000);
+        let out = merge(&agents, &panes, &session, 2000);
         assert_eq!(out[0]["status"], "idle", "the status keeps its meaning");
         assert_eq!(out[0]["background"][0]["label"], "Explore");
         assert_eq!(out[0]["background"][0]["since_ms"], 5);
@@ -760,7 +669,7 @@ mod tests {
         let session = session_p1();
         let panes = vec![pane("p1", Some("claude"), Some("blocked"))];
         let agents = vec![agent("webshop-claude", Some("orch:p1"), "blocked", 1000)];
-        let list = merge(&agents, &panes, &session, None, 2000);
+        let list = merge(&agents, &panes, &session, 2000);
         let question = QuestionRow {
             id: 1,
             ts_ms: 1000,

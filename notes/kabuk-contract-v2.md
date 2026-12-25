@@ -3,8 +3,8 @@
 What the phone (Kabuk, `app/src/main/java/app/kabuk/agents/Orch.kt`) and orchtool (`orch` 0.1.0, `orchd`)
 promise each other. Supersedes `kabuk-contract.md` (herdr era). The code this describes: `crates/orch/src/watch.rs`
 (stream), `crates/orch/src/exit.rs` (exit codes), `crates/orchd/src/server.rs` (`pane.send --expect`,
-`ask.answer`). Telegram is no longer part of orchtool (Murat, 2026-11-03); Kabuk keeps herdr only as a fallback
-and still sees herdr panes through the stream.
+`ask.answer`). Telegram is no longer part of orchtool (Murat, 2026-11-03). herdr
+support was removed on 2026-12-25: every pane in the stream and in the actions below is an orch pane.
 
 ## 1. Transport
 
@@ -44,7 +44,7 @@ with `readLine()`. Closing the channel closes `orch`'s stdin and ends it at once
 
   `agents[]`: `name` (bus name, or `<kind>-<pane id>` for an unregistered agent pane), `kind` (claude/codex/shell…),
   `status` (blocked/working/idle/done/unknown — the screen's dialog detection wins over the bus for `blocked`),
-  `status_text` (string/null), `pane` (`orch:pN`, `herdr:ID`, or null), `cwd`, `workspace` (label, "" when not
+  `status_text` (string/null), `pane` (`orch:pN` or null), `cwd`, `workspace` (label, "" when not
   placed), `workspace_number` (1-based, 0 when not placed), `focused` (bool: the pane is the focus of the active
   tab of the workspace last raised by `orch focus` — not what any particular TUI shows), `seen_ms` (int/null),
   `registered` (bool),
@@ -54,9 +54,8 @@ with `readLine()`. Closing the channel closes `orch`'s stdin and ends it at once
   orchd types a continue message into the pane one minute after the reset, once per pause, and posts a `msg`
   to murat (thread "limits") when the limit is hit and when it continued. Switch per pane:
   `orch auto-continue <pane> on|off` (without on/off: prints the state; exit 14 for an unknown pane).
-- **Who is listed:** registered agents whose orch pane is running; herdr-pane agents whose pane herdr reports alive
-  (when herdr cannot be asked they stay listed); pane-less agents (MCP only) seen within **6 h**; plus unregistered
-  running agent panes. Everything else is dropped silently (no "gone" marker).
+- **Who is listed:** registered agents whose orch pane is running; pane-less agents (MCP only) seen within **6 h**;
+  plus unregistered running agent panes. Everything else is dropped silently (no "gone" marker).
 - **Error line:** `{"error": "<text>"}` when orchd cannot be reached or does not answer within **10 s**; the
   stream retries every **5 s** and the next good line is again full state. Kabuk clears what it shows on an error
   line. `--once` prints one line and exits (20 when orchd is unreachable).
@@ -76,7 +75,7 @@ with `readLine()`. Closing the channel closes `orch`'s stdin and ends it at once
 | show an agent in the TUI | `"$O" focus <pane>` (orch panes only) | nothing |
 | copy a pane's text | `"$O" read <pane> --lines 4000` | the text |
 
-`<pane>` is the stream's `agents[].pane` verbatim (`orch:p3` or `herdr:…`); `orch` strips `orch:`. The `--hash`
+`<pane>` is the stream's `agents[].pane` verbatim (`orch:p3`); `orch` strips `orch:`. The `--hash`
 must come from a read with the **same `--lines`** as the send. `--literal` makes a numeric answer the answer text,
 not an option index.
 
@@ -101,13 +100,11 @@ or "taken" from them, nor release its own answer ledger.
 
 ## 4. Guarantees
 
-- **Atomic check-and-send, orch panes only:** `pane.send` with `expect` hashes the pane's recent text (the given
+- **Atomic check-and-send:** `pane.send` with `expect` hashes the pane's recent text (the given
   `lines`) and writes the key under the terminal lock; nothing can change in between. Then the (pane, hash) is
   recorded for **30 s**: a second `send --expect` with the same hash on that pane gets `answered` (11), so phone,
   TUI and CLI cannot answer the same dialog twice. The window is per pane and keyed by the hash; after 30 s the
   same hash is accepted again (the dialog must then still be on screen for the hash to match).
-- **herdr panes are best effort:** `send herdr:… --expect` re-reads through herdr, compares, then types — not
-  atomic, and there is no answered record, so a second answer to an unchanged herdr screen goes through.
 - **Bus questions: first answer wins** (`ask.answer` is one transaction); the loser gets 11 with the winning
   answer on stderr. The answerer's name (`--by kabuk`) lands in the timeline.
 - `screens` carries the **recent 60 lines**, while orchd classifies `blocked` from the **visible screen**; they
@@ -254,7 +251,7 @@ An agent can sit at its prompt (`idle`: it takes input) while background subagen
 it started still run. Its hooks report them (`pane.background`, see README "Background work"); `status` keeps its
 meaning. Nothing in `v` changes; old Kabuk builds ignore the new keys.
 
-- **Stream:** `agents[].background`: array, oldest first, `[]` when none (also for herdr and pane-less agents):
+- **Stream:** `agents[].background`: array, oldest first, `[]` when none (also for pane-less agents):
   `{id, kind, label, since_ms}`. `kind` = subagent/shell/monitor/workflow/teammate/… ("other" when unknown),
   `label` = one plain line of at most 80 characters (subagent type, command or description), `since_ms` = when
   orchd first heard of it (unix ms). Count = its length. `workspaces[].background` and

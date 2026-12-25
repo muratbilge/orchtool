@@ -48,8 +48,6 @@ pub const HELP: &str = "Exit codes:
 /// [`ClientError::Remote`] with a code).
 #[derive(Debug)]
 pub enum CliError {
-    /// The best-effort herdr `send --expect`: the screen changed between the read and the send.
-    Changed(String),
     /// `answer` lost first-answer-wins; the message names who answered and what.
     Answered(String),
     /// orchd could not be reached or did not answer.
@@ -61,10 +59,9 @@ pub enum CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CliError::Changed(m)
-            | CliError::Answered(m)
-            | CliError::Unreachable(m)
-            | CliError::NotFound(m) => f.write_str(m),
+            CliError::Answered(m) | CliError::Unreachable(m) | CliError::NotFound(m) => {
+                f.write_str(m)
+            }
         }
     }
 }
@@ -75,7 +72,6 @@ impl std::error::Error for CliError {}
 pub fn code(e: &anyhow::Error) -> i32 {
     if let Some(c) = e.downcast_ref::<CliError>() {
         return match c {
-            CliError::Changed(_) => CHANGED,
             CliError::Answered(_) => ANSWERED,
             CliError::Unreachable(_) => UNREACHABLE,
             CliError::NotFound(_) => NOT_FOUND,
@@ -159,7 +155,6 @@ mod tests {
             "protocol mismatch is not 'down'"
         );
         let cli = |e: CliError| code(&anyhow::Error::new(e).context("ctx"));
-        assert_eq!(cli(CliError::Changed("c".into())), 10);
         assert_eq!(cli(CliError::Answered("a".into())), 11);
         assert_eq!(cli(CliError::Unreachable("u".into())), 20);
         assert_eq!(code(&anyhow::anyhow!("plain")), 1);

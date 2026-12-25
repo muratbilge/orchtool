@@ -327,7 +327,7 @@ pub fn normalize_name(name: &str) -> String {
 pub struct RegisterAgent {
     /// "claude", "codex", "shell", …
     pub kind: String,
-    /// "orch:p3" or "herdr:w1C:p1"
+    /// "orch:p3"
     #[serde(default)]
     pub pane: Option<String>,
     #[serde(default)]

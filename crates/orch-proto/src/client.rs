@@ -224,17 +224,11 @@ fn start_daemon(socket: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Where the calling program runs: `orch:<pane>` inside an orch pane, `herdr:<pane>` inside a
-/// herdr pane, else `None`.
+/// Where the calling program runs: `orch:<pane>` inside an orch pane, else `None`.
 pub fn current_pane() -> Option<String> {
     if let Ok(p) = std::env::var("ORCH_PANE") {
         if !p.is_empty() {
             return Some(format!("orch:{p}"));
-        }
-    }
-    if let Ok(p) = std::env::var("HERDR_PANE_ID") {
-        if !p.is_empty() {
-            return Some(format!("herdr:{p}"));
         }
     }
     None

@@ -1,8 +1,8 @@
-//! Continue after a usage-limit reset (herdr needed a cron script for this; orchd sees every
-//! screen itself). When an agent's screen ends with its limit notice ("You've hit your usage
-//! limit … try again at 5:03 AM"), the pane's status becomes `limited` and Murat gets a
-//! message; one minute after the reset time orchd types a continue message into the pane,
-//! once per pause. On by default; `orch auto-continue <pane> off` turns it off for a pane.
+//! Continue after a usage-limit reset (orchd sees every screen itself). When an agent's screen
+//! ends with its limit notice ("You've hit your usage limit … try again at 5:03 AM"), the pane's
+//! status becomes `limited` and Murat gets a message; one minute after the reset time orchd types
+//! a continue message into the pane, once per pause. On by default; `orch auto-continue <pane> off`
+//! turns it off for a pane.
 
 use crate::detect::{self, Detected};
 use crate::server::Daemon;

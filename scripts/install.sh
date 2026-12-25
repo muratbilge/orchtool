@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build release binaries and copy them to ~/.local/bin (on PATH; herdr lives there too).
+# Build release binaries and copy them to ~/.local/bin (on PATH).
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
